@@ -68,8 +68,11 @@ in {
         # cookies. A plain `> settings.yml` created it 0644 under the default
         # umask, and on an existing file `>` keeps whatever mode it already
         # had -- so write a fresh file under umask 077 and rename it over the
-        # old one. The container chowns the directory to its own uid on start
-        # (with CAP_CHOWN, kept below), and 0600 for that owner is all it needs.
+        # old one. The container chowns the directory to its own uid (977) on
+        # start, with CAP_CHOWN (kept below). That alone is NOT enough to read
+        # it: the image's entrypoint and granian both run as root, and root
+        # without CAP_DAC_OVERRIDE cannot open a 0600 file owned by 977 -- see
+        # the ExecStart comment.
         (
           umask 077
           ${pkgs.gnused}/bin/sed "s|__SECRET__|$secret|" ${./settings.yml} > "$cfgdir/settings.yml.tmp"
@@ -104,13 +107,24 @@ in {
         # localhost, which resolves to 127.0.0.1 here) and cloudflared (in
         # WSL, at 127.0.0.1:8888, behind Cloudflare Access).
         # checks/service-binds.nix enforces this.
+        #
+        # DAC_OVERRIDE: settings.yml is 0600 and owned by the image's searxng
+        # user (977), but the server runs as root. With --cap-drop ALL and only
+        # CHOWN/SETGID/SETUID, root cannot read it, and every start died with
+        # "Permission denied: '/etc/searxng/settings.yml'" -- from 2026-11-24,
+        # once settings.yml became 0600 (above), until this fix: about 8,000
+        # restarts, search down for every client. Reproduced on a throwaway
+        # 977:977 0600 config with both the June image and the pinned 2026.8.20
+        # one: these caps fail, these caps + DAC_OVERRIDE start. Running as
+        # --user 977 also works, but then nothing can chown a fresh host-owned
+        # config dir on a new machine.
         ExecStart = ''
           ${cfg.dockerBin} run --rm --name searxng \
             --network ${dockerNet.name} \
             -p 127.0.0.1:${toString cfg.port}:8080 \
             -v ${cfgDir}:/etc/searxng \
             -e SEARXNG_BASE_URL=http://localhost:${toString cfg.port}/ \
-            --cap-drop ALL --cap-add CHOWN --cap-add SETGID --cap-add SETUID \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETGID --cap-add SETUID --cap-add DAC_OVERRIDE \
             ${cfg.image}
         '';
         ExecStop = "${cfg.dockerBin} stop searxng";
