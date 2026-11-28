@@ -37,6 +37,11 @@
                 shift
                 if [[ $# -gt 0 ]]; then shift; fi
                 ;;
+              --network-host)
+                # Back to the old default: shares the host's network namespace.
+                MODE="host-network"
+                shift
+                ;;
               -h|--help)
                 cat << HELP
       Usage: terminal [OPTIONS]
@@ -46,6 +51,7 @@
       OPTIONS:
         -p, --persistent     Persistent home directory (survives container restarts)
         -w, --workspace DIR  Mount DIR as workspace (default: current directory)
+        --network-host       Share the host's network namespace (unsafe)
         -h, --help          Show this help
 
       MODES:
@@ -53,18 +59,20 @@
         Persistent:          Home directory persists in ~/.local/share/docker-terminal
                              (owned by uid 1000, the image user)
         Workspace:           Mount a directory for project work
+        host-network:        --network host (equivalent to --network-host)
 
       SSH: the host SSH agent is forwarded when SSH_AUTH_SOCK is set;
       private keys are never mounted into the container.
 
       ENVIRONMENT:
-        DOCKER_TERMINAL_IMAGE  Override image (default: ${repoConfig.dockerHubUser}/terminal:latest)
+        DOCKER_TERMINAL_IMAGE               Override image (default: ${repoConfig.dockerHubUser}/terminal:latest)
+        DOCKER_TERMINAL_USE_HOST_NETWORK=1  Equivalent to --network-host
 
       EXAMPLES:
         terminal                    # Ephemeral session
         terminal -p                 # Persistent session
         terminal -w ~/projects/foo  # Work on specific project
-        terminal -w .               # Work in current directory
+        terminal --network-host     # Share host network namespace (unsafe)
       HELP
                 exit 0
                 ;;
@@ -76,14 +84,24 @@
             esac
           done
 
+          # NOTE (2026-11-28): the default changed from --network host to the
+          # default bridge. The old default let the container reach every
+          # loopback-only service on the host (none of which authenticate) and
+          # let it bind host ports. --network host is still available:
+          #   - CLI flag  : terminal --network-host
+          #   - Environment: DOCKER_TERMINAL_USE_HOST_NETWORK=1
+          #   - Module option: my.dockerTerminal.hostNetwork = true
+          #
           # Base Docker args. Default bridge networking: the container gets
           # outbound network but does NOT share the host's namespace, so it
           # cannot reach the host's loopback-only services (Qdrant, SearXNG,
           # Ollama, the scottapp databases -- none of which authenticate) and
           # anything it listens on stays inside it. SSH agent forwarding does
           # not need host networking: it is the socket bind-mount below.
-          # my.dockerTerminal.hostNetwork opts back into --network host.
           DOCKER_ARGS=("-it" "--rm")
+          if [ "''${DOCKER_TERMINAL_USE_HOST_NETWORK:-0}" = "1" ] || [ "$MODE" = "host-network" ]; then
+            DOCKER_ARGS+=("--network" "host")
+          fi
           ${lib.optionalString cfg.hostNetwork ''DOCKER_ARGS+=("--network" "host")''}
 
           # Configure based on mode

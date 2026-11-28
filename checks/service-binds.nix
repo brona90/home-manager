@@ -19,6 +19,17 @@
 #            BUILT home configuration, so the guard reads the ExecStart that
 #            activation would install and not a module's source text.
 #
+# Nix-side serialisation invariant.  `u.Service.ExecStart` is a LIST of strings
+# produced by home-manager's type normalisation (a single command becomes
+# `["/run/current-system/..."]`, multiple entries produce multiple list items).
+# `builtins.concatStringsSep " " (pkgs.lib.toList ...)` flattens that list into
+# a single space-separated line — the EXACT command text that activation writes
+# into the unit file.  This line is then fed to `while read …; set -- $cmd` in
+# the shell builder, so the guard's parser sees the same words the systemd
+# manager would see.  If the normalisation or the flat-join ever diverge from
+# systemd's parsing, every guard here silently checks nothing: the invariant
+# is that the Nix serialisation faithfully reproduces the shell word list.
+#
 # Paths are relative to THIS file, so anything at the repo root reads `../`.
 {
   pkgs,

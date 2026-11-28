@@ -29,6 +29,10 @@
       if ${dockerBin} network inspect ${name} >/dev/null 2>&1; then exit 0; fi
       if ${dockerBin} network create --driver bridge ${name} >/dev/null; then exit 0; fi
       # Lost a race with the other unit's create: fine if it exists now.
+      # If inspect ALSO fails (exit 1) the script exits non-zero — fail closed.
+      # This catches the lost-race + gone-network corner (the docker0 bridge
+      # vanished under us, see top comment) rather than silently letting the
+      # unit fall back to the default bridge.
       ${dockerBin} network inspect ${name} >/dev/null
     '';
   };
