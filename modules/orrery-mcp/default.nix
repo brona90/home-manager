@@ -101,7 +101,8 @@ in {
   config = lib.mkIf cfg.enable {
     # On PATH as well as registered below. Claude Code running natively on
     # Windows cannot use a /nix/store path that changes on every rebuild, so it
-    # names ~/.nix-profile/bin/orrery-mcp instead -- which only resolves because
+    # names orrery-mcp under the active generation's home-path/bin instead
+    # (windowsBinDir in modules/claude-code.nix) -- which only resolves because
     # the launcher is here. That entry used to be hand-written in the Windows
     # .claude.json; windowsProfileBin below is what generates it now, and
     # checks/windows-bridge.nix is what refuses the name if this line ever goes.

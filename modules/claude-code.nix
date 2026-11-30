@@ -330,18 +330,23 @@
           type = lib.types.nullOr lib.types.str;
           default = null;
           description = ''
-            Name of the wrapper under ~/.nix-profile/bin that the Windows-side
-            Claude Code runs for this hook, or null for "this hook means nothing
-            on Windows" -- which is the default, because most of them do not.
+            Name of a binary in home.packages that the Windows-side Claude Code
+            runs for this hook, through the active home-manager generation's
+            home-path/bin (windowsBinDir in modules/claude-code.nix), or null for
+            "this hook means nothing on Windows" -- which is the default, because
+            most of them do not. The option keeps its historical name; the
+            ~/.nix-profile/bin it once meant is missing for the length of every
+            switch.
 
             A bare NAME rather than a command, and that restriction is the point.
             This host's settings.json is regenerated on every switch, so it can
             name /nix/store paths safely. The Windows one is MERGED into a file
             Claude Code also writes, and nothing revisits it between switches, so
             a store path recorded there goes on naming a generation that garbage
-            collection can remove. The profile symlink is the only handle that
-            survives a rebuild; taking a name means a caller cannot pass anything
-            that would not. checks/windows-bridge.nix enforces it.
+            collection can remove. The generation GC root is a handle that
+            survives a rebuild and stays valid during one; taking a name means a
+            caller cannot pass anything that would not.
+            checks/windows-bridge.nix enforces it.
 
             May legitimately differ from `command': kg-capture-hook-win exists
             only because the Windows caller sends Windows paths that the WSL hook
@@ -423,9 +428,10 @@
         # option and the module that has to answer for it.
         type = lib.types.nullOr lib.types.str // {emptyValue = {};};
         description = ''
-          Name of the wrapper under ~/.nix-profile/bin that the Windows-side
-          Claude Code launches for this server, or null for "this server is
-          deliberately WSL-only".
+          Name of a binary in home.packages that the Windows-side Claude Code
+          launches for this server through windowsBinDir (the active
+          generation's home-path/bin, not ~/.nix-profile/bin -- see
+          windowsBinDir), or null for "this server is deliberately WSL-only".
 
           THERE IS NO DEFAULT, and the absence is the guard. Declaring an MCP
           server is the one moment somebody knows whether it belongs on the
@@ -464,7 +470,7 @@
   # The same contributed lists, rendered for the OTHER Claude Code: the one
   # running natively on Windows against work that lives in WSL. It reaches these
   # scripts through wsl.exe, so the command is a crossing rather than a path and
-  # the binary is named through the profile, for the reason on windowsProfileBin.
+  # the binary is named through windowsBinDir, for the reason on windowsProfileBin.
   #
   # Derived from the SAME list hookEntries reads, not from a second list beside
   # it, and that is the whole fix. These three hooks previously existed as
@@ -474,10 +480,42 @@
   # did while that file survived. A hook that should not cross opts out by
   # leaving windowsProfileBin null, which records the decision next to the hook
   # instead of as an absence somewhere else.
+  # WHERE A WINDOWS CROSSING FINDS ITS BINARY, for every hook and MCP server
+  # that crosses. One definition, so the three renderers below cannot disagree.
+  #
+  # NOT ~/.nix-profile/bin, which is what this used to be, on the belief that
+  # the profile symlink "survives a rebuild". It survives one; it is absent
+  # DURING one. home-manager's installPackages step is `nix profile remove
+  # home-manager-path' followed by a separate `nix profile install' of the new
+  # one, and the second step evaluates for 8 to 46 seconds on this machine. In
+  # between, ~/.nix-profile is a generation that carries none of home.packages
+  # -- the odd-numbered profile-*-link entries, one per switch. Every Windows
+  # hook that fired in that window ran `zsh:1: no such file or directory:
+  # .../.nix-profile/bin/claude-home-guard', exit 127: all eight such failures
+  # recorded between 2026-10-25 and 2026-11-24 land inside one of those
+  # windows to the second, and kg-prompt-recall-hook was caught by the same
+  # gap once. The WSL side never sees it because it invokes by store path.
+  #
+  # current-home is home-manager's own GC root for the ACTIVE generation. It is
+  # repointed by a single `nix-store --add-root' at the end of activation, so
+  # there is no moment at which it names nothing: before that line it is the
+  # old generation, complete; after it, the new one, complete. It is also a GC
+  # root, so the dangling-store-path hazard windowsProfileBin exists to avoid
+  # does not apply, and home-path is exactly home.packages -- the set
+  # windows-bridge-profile-bins-exist already checks -- with nothing a stray
+  # `nix profile install' could add. checks/windows-bridge.nix
+  # (windows-bridge-no-nix-profile) refuses the old spelling in any merged
+  # fragment.
+  #
+  # The state dir is spelled from config.xdg.stateHome, which is also what the
+  # session exports as XDG_STATE_HOME -- the variable the activation script
+  # resolves its gcroots directory from.
+  windowsBinDir = "${config.xdg.stateHome}/home-manager/gcroots/current-home/home-path/bin";
+
   windowsHookEntries = commands:
     map (c: {
       type = "command";
-      command = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${config.home.homeDirectory}/.nix-profile/bin/${c.windowsProfileBin}";
+      command = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${windowsBinDir}/${c.windowsProfileBin}";
       inherit (c) timeout;
     })
     (lib.filter (c: c.windowsProfileBin != null) commands);
@@ -528,7 +566,7 @@
           args =
             ["-d" wslDistro "--"]
             ++ windowsMcpEnvArgs s.env
-            ++ ["${config.home.homeDirectory}/.nix-profile/bin/${s.windowsProfileBin}"]
+            ++ ["${windowsBinDir}/${s.windowsProfileBin}"]
             ++ s.args;
           # Empty deliberately; see windowsMcpEnvArgs. A value here would be set
           # for wsl.exe on the Windows side and never reach the server.
@@ -678,16 +716,18 @@
   # there; a file dropped in C:\Users\<winuser> turns up in a directory nobody
   # lists, next to sixty of Windows' own.
   #
-  # Named through the profile, not by store path, for the reason recorded on
+  # Named through windowsBinDir, not by store path, for the reason recorded on
   # windowsProfileBin: this fragment is MERGED into a file that is never
   # regenerated, so a /nix/store path written into it dangles at the next
   # rebuild and the hook stops running on one side only, silently -- which is
-  # the exact failure this whole module was written to end.
+  # the exact failure this whole module was written to end. And not through
+  # ~/.nix-profile either, which is missing for the length of every switch;
+  # see windowsBinDir for the 127s that cost.
   #
   # The timeout is the WSL one's 5 seconds plus room for a cold `wsl.exe' start,
   # which the WSL side never pays. A hook that times out does not fail loudly;
   # it just stops deciding, so the number that matters is the slow case.
-  windowsHomeGuardCommand = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${config.home.homeDirectory}/.nix-profile/bin/claude-home-guard";
+  windowsHomeGuardCommand = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${windowsBinDir}/claude-home-guard";
 
   windowsHooks =
     {
@@ -750,7 +790,8 @@
   #     homeWriteGuard said crossing it needed a separator conversion and a test
   #     that feeds it a backslash, and it has both. It arrives with the same
   #     pairing requirement statusLine has -- the command names
-  #     ~/.nix-profile/bin/claude-home-guard, so the package is in home.packages,
+  #     claude-home-guard through windowsBinDir (home-path/bin, which is built
+  #     from home.packages), so the package is in home.packages,
   #     and claiming the key without that would name a binary that is not there.
   #   enabledPlugins.<each sharedPlugins key> -- the named keys only. jq's `*'
   #     merges objects recursively, so claiming one key leaves every plugin
@@ -978,7 +1019,8 @@ in {
       # (previously duplicated in home/linux.nix and home/darwin.nix).
       #
       # homeWriteGuard is in the profile because the Windows settings fragment
-      # names it BY NAME under ~/.nix-profile/bin rather than by store path --
+      # names it BY NAME under windowsBinDir -- the active generation's
+      # home-path/bin, i.e. exactly this list -- rather than by store path --
       # see windowsProfileBin, and see statusline-command.sh for what naming a
       # thing the flake does not install actually costs. The WSL side still
       # invokes it by store path, so this is the only thing making the Windows
@@ -988,7 +1030,7 @@ in {
       # for the same reason statusline-command.sh was: nothing installed it,
       # because until now nothing named it by name. The WSL side registers that
       # server by store path and has worked throughout, so the omission was
-      # invisible from here; the Windows entry names
+      # invisible from here; the Windows entry named
       # ~/.nix-profile/bin/porkbun-mcp, which did not exist. Declaring the server
       # to cross is what makes installing it necessary, and
       # windows-bridge-profile-bins-exist is what refuses one half of the pair.

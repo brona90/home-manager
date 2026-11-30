@@ -132,8 +132,9 @@ bug — work out what it was protecting before you touch the guard itself.
 | `claude-home-guard-wired` | the home-root write guard is referenced from `settings.json` under `PreToolUse`/`PostToolUse` with the right matchers |
 | `claude-home-guard-decides` | the built home-root guard decides its policy matrix correctly, not merely wired |
 | `windows-bridge-attribution` | the managed Windows `settings.json` fragment keeps the empty `attribution` block |
-| `windows-bridge-no-store-paths` | no `/nix/store` path reaches a Windows fragment (it is merged, never regenerated, so the path would dangle); name binaries via `~/.nix-profile/bin` |
-| `windows-bridge-profile-bins-exist` | every name crossed through `~/.nix-profile/bin` (kg hooks, MCP servers) is provided by some package in `home.packages` |
+| `windows-bridge-no-store-paths` | no `/nix/store` path reaches a Windows fragment (it is merged, never regenerated, so the path would dangle); name binaries via `windowsProfileBin` |
+| `windows-bridge-no-nix-profile` | no Windows fragment reaches a binary through `~/.nix-profile/bin`, which is missing for the length of every switch; crossings use `~/.local/state/home-manager/gcroots/current-home/home-path/bin` |
+| `windows-bridge-profile-bins-exist` | every name crossed through `home-path/bin` (kg hooks, MCP servers) is provided by some package in `home.packages` |
 | `windows-bridge-profile-bin-installed` | the crossed home-guard binary is installed in the profile by identity, not merely by name |
 | `windows-bridge-claude-kg-hooks` | the three claude-kg hooks are still generated for the Windows side |
 | `windows-bridge-home-guard-crosses` | the home-root write rule is actually wired for the Windows caller |
@@ -198,7 +199,11 @@ message.)
   their directories have no write bit, so `rm -rf` fails partway.
 - Never hardcode a `/nix/store/<hash>/` path into anything outside the flake —
   the hash changes on every rebuild. Use the stable wrappers in
-  `~/.nix-profile/bin/` (`kg-server`, `searxng-mcp`, `emacs-mcp-server`).
+  `~/.nix-profile/bin/` (`kg-server`, `searxng-mcp`, `emacs-mcp-server`) — or,
+  for anything another process fires unattended (a Windows-side hook or MCP
+  entry), `~/.local/state/home-manager/gcroots/current-home/home-path/bin/`:
+  `~/.nix-profile/bin` is empty of `home.packages` for the 8-46 s of every
+  switch, and a hook fired in that window exits 127.
 - `config.local.nix` merges over `config.nix` with `recursiveUpdate`: nested
   attrsets merge key-by-key, but **lists and scalars replace wholesale**.
 - Secrets are sops-nix (`secrets/secrets.yaml`, age key at
