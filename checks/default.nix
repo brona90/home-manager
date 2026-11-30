@@ -86,7 +86,7 @@ import ./tmux-helper.nix {inherit pkgs;}
       })
       (lib.filterAttrs (_: f: f.mode == "merge-json")
         homeConfigs."${user.username}@${system}".config.my.windowsBridge.files);
-    # Every ~/.nix-profile/bin name the Windows side is told to run, from both
+    # Every home-path/bin name the Windows side is told to run, from both
     # kinds of contribution. Read from the option values rather than by grepping
     # the rendered fragments, so the guard is asking about what the modules
     # DECLARED -- a name misspelled identically in both places is still caught,
@@ -109,8 +109,8 @@ import ./tmux-helper.nix {inherit pkgs;}
     }
     // import ./windows-bridge.nix {
       inherit lib pkgs winSettingsText winTargets winMergedFiles winProfileBins;
-      # A Windows hook command names a binary under ~/.nix-profile/bin. Whether
-      # that binary is IN the profile is a fact about home.packages, not about
+      # A Windows hook command names a binary under the active generation's
+      # home-path/bin. Whether that binary is IN it is a fact about home.packages, not about
       # the fragment, so the guard needs both halves to compare them.
       homeWriteGuard = homeConfigs."${user.username}@${system}".config.my.claudeCode.homeWriteGuardPackage;
       homePackages = homeConfigs."${user.username}@${system}".config.home.packages;

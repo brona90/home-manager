@@ -117,8 +117,8 @@
   # failure is silent -- the thing stops working on Windows while continuing to
   # work in WSL, which is the exact shape of drift this bridge exists to stop.
   #
-  # Hence windowsProfileBin taking a NAME under ~/.nix-profile/bin instead of a
-  # command. This guard is what keeps that from being merely a convention.
+  # Hence windowsProfileBin taking a NAME, rendered under windowsBinDir, instead
+  # of a command. This guard is what keeps that from being merely a convention.
   #
   # SCOPED BY MODE, NOT BY NAME. It used to read winSettingsText and nothing
   # else, which was correct exactly as long as .claude/settings.json was the only
@@ -161,7 +161,8 @@
           echo '       That file is merged, not regenerated, so the path is never refreshed:'
           echo '       it dangles as soon as the store path changes and the hook stops running,'
           echo '       silently, on the Windows side only.'
-          echo '       Name the wrapper through ~/.nix-profile/bin instead (windowsProfileBin).'
+          echo '       Name the wrapper by windowsProfileBin instead; it is rendered through'
+          echo '       windowsBinDir in modules/claude-code.nix.'
           fail=1
         fi
       done
@@ -169,7 +170,88 @@
       touch $out
     '';
 
-  # Every name crossed through ~/.nix-profile/bin is a name the profile ships.
+  # No merged Windows fragment reaches a binary through ~/.nix-profile.
+  #
+  # The other half of the trade no-store-paths forces. A store path dangles
+  # after a rebuild; ~/.nix-profile/bin is missing DURING one. home-manager's
+  # installPackages runs `nix profile remove home-manager-path' and then a
+  # separate `nix profile install' that evaluates for 8 to 46 seconds here, and
+  # for that whole window the profile carries none of home.packages. Every
+  # Windows hook that fired then died `zsh:1: no such file or directory', exit
+  # 127. All eight such failures in the transcripts, 2026-10-25 to 2026-11-24,
+  # fall inside one of those windows to the second -- seven of them the
+  # home-root guard's PostToolUse:Bash, one its PreToolUse:Write -- and
+  # kg-prompt-recall-hook was caught the same way once. A PreToolUse hook that
+  # fails non-blockingly lets the write through, so for the length of a switch
+  # the home-root rule was off on Windows.
+  #
+  # Scanned per merged file and by substring rather than by event, so an MCP
+  # server in .claude.json is held to it exactly as a hook in settings.json is.
+  # The positive half -- at least one crossing names windowsBinDir -- is there so
+  # the guard cannot pass by scanning fragments that cross nothing at all.
+  #
+  # MUTATIONS, each a faithful edit of one anchor in modules/claude-code.nix,
+  # restored from a pristine copy with its sha256 compared after every case:
+  #
+  #   MUTANT                                        no-nix-profile  home-guard-crosses
+  #   windowsBinDir back to ~/.nix-profile/bin            1               1
+  #   only the MCP renderer reverted                      1               0
+  #   only the contributed-hook renderer reverted         1               0
+  #   only the home-root guard command reverted           1               1
+  #   windowsBinDir moved to ~/.local/bin (vacuity)       1               1
+  #
+  # Rows two and three are the reason this is scanned by file: home-guard-crosses
+  # passes both, so without this guard a partial revert would ship. The first
+  # run of the last row "failed" by aborting under errexit with no GUARD line
+  # (see the `|| true' below); it is recorded here as re-run after that fix.
+  windows-bridge-no-nix-profile =
+    pkgs.runCommand "windows-bridge-no-nix-profile" {
+      nativeBuildInputs = [pkgs.jq];
+      manifest = builtins.toJSON winMergedFiles;
+      passAsFile = ["manifest"];
+    } ''
+      count=$(jq 'length' "$manifestPath")
+      if [ "$count" -eq 0 ]; then
+        echo 'GUARD: no merge-json files were handed to this guard, so it scanned nothing.'
+        exit 1
+      fi
+
+      fail=0
+      crossings=0
+      for i in $(seq 0 $((count - 1))); do
+        name=$(jq -r ".[$i].name" "$manifestPath")
+        target=$(jq -r ".[$i].target" "$manifestPath")
+        jq -r ".[$i].text" "$manifestPath" > fragment.json
+        if grep -o '[^"]*/\.nix-profile/[^"]*' fragment.json; then
+          echo "GUARD: the Windows fragment '$name' ($target) reaches the binaries above"
+          echo '       through ~/.nix-profile, which is missing for the 8-46 s of every'
+          echo '       home-manager switch (nix profile remove, then a separate install).'
+          echo '       A hook fired in that window exits 127; a PreToolUse guard that'
+          echo '       fails that way lets the write through. Render it through'
+          echo '       windowsBinDir in modules/claude-code.nix.'
+          fail=1
+        fi
+        # `|| true' is load-bearing: stdenv runs this under errexit and
+        # pipefail, so a fragment with no crossing in it made grep's exit 1
+        # abort the whole builder with no GUARD line -- the vacuity mutant
+        # "failed" for that reason before this was here, which is a check
+        # failing without saying why, and would have failed a correct tree the
+        # day a merged file that crosses nothing is added.
+        n=$({ grep -o '/home-manager/gcroots/current-home/home-path/bin/' fragment.json || true; } | wc -l)
+        crossings=$((crossings + n))
+      done
+      if [ "$crossings" -eq 0 ]; then
+        echo 'GUARD: no merged fragment names a binary through windowsBinDir at all.'
+        echo '       The home-root guard, the kg hooks and the MCP servers all cross, so'
+        echo '       zero means the rendering changed shape and this guard is now'
+        echo '       scanning text that crosses nothing.'
+        fail=1
+      fi
+      [ "$fail" -eq 0 ] || exit 1
+      touch $out
+    '';
+
+  # Every name crossed through home-path/bin is a name home.packages ships.
   #
   # windows-bridge-profile-bin-installed below asks the same question about one
   # package by identity, which is the stronger answer where it applies: it proves
@@ -244,7 +326,7 @@
           fi
         done < "$pkgPathsPath"
         if [ "$found" -eq 0 ]; then
-          echo "GUARD: the Windows side is told to run ~/.nix-profile/bin/$name, but no"
+          echo "GUARD: the Windows side is told to run home-path/bin/$name, but no"
           echo '       package in home.packages provides that name, so the path does not'
           echo '       exist. The WSL side keeps working -- it invokes the same program by'
           echo '       store path -- and the Windows half fails with "command not found",'
@@ -374,10 +456,10 @@
   # The binary a Windows hook names is one the flake actually installs.
   #
   # windows-bridge-no-store-paths forces every crossed command to be named
-  # through ~/.nix-profile/bin, because a store path in a merged file dangles.
-  # That trade is only sound if the profile really carries the name: a hook
-  # pointing at ~/.nix-profile/bin/claude-home-guard when nothing puts
-  # claude-home-guard in the profile is not a dangling path, it is a command not
+  # through the active generation's home-path/bin, because a store path in a
+  # merged file dangles. That trade is only sound if home-path really carries the
+  # name: a hook pointing at home-path/bin/claude-home-guard when nothing puts
+  # claude-home-guard in home.packages is not a dangling path, it is a command not
   # found -- which Claude Code reports, if at all, on the Windows side only.
   #
   # This is the statusline-command.sh failure with the arrow reversed. There the
@@ -396,7 +478,7 @@
     } ''
       if [ "$installed" != "true" ]; then
         echo "GUARD: $guard is named in the Windows settings.json fragment through"
-        echo '       ~/.nix-profile/bin, but it is not in home.packages, so that path'
+        echo '       home-path/bin, but it is not in home.packages, so that path'
         echo '       does not exist. The WSL side keeps working -- it calls the same'
         echo '       program by store path -- and the Windows hook silently stops.'
         echo '       Add it to home.packages in modules/claude-code.nix.'
@@ -419,9 +501,11 @@
   # a directory nobody lists. That is precisely how 371 of them accumulated in
   # /home/gfoster.
   #
-  # Asserted through ~/.nix-profile/bin rather than by store path, which
-  # windows-bridge-no-store-paths independently forbids: between them, the
-  # command has to be a profile name AND has to be this profile name.
+  # Asserted through windowsBinDir (the active generation's home-path/bin)
+  # rather than by store path, which windows-bridge-no-store-paths independently
+  # forbids, and rather than through ~/.nix-profile/bin, which
+  # windows-bridge-no-nix-profile forbids: between them, the command has to be a
+  # generation name AND has to be this name.
   windows-bridge-home-guard-crosses =
     pkgs.runCommand "windows-bridge-home-guard-crosses" {
       nativeBuildInputs = [pkgs.jq];
@@ -434,7 +518,7 @@
         event=''${want%%:*}
         bin=''${want#*:}
         jq -e --arg e "$event" --arg b "$bin" \
-          '[.hooks[$e][]?.hooks[]?.command] | any(endswith("/.nix-profile/bin/" + $b))' \
+          '[.hooks[$e][]?.hooks[]?.command] | any(endswith("/home-manager/gcroots/current-home/home-path/bin/" + $b))' \
           "$settingsPath" > /dev/null \
           || { echo "GUARD: the Windows settings.json fragment runs no $bin on $event."; \
                echo '       The home-root write rule would then be enforced on the WSL side'; \

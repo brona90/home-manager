@@ -85,12 +85,15 @@ unreachable from the Windows host. Register them by having Windows launch the
 Linux binary:
 
 ```sh
-claude mcp add claude-kg -s user -- wsl.exe -d Debian -e /home/gfoster/.nix-profile/bin/kg-server
+claude mcp add claude-kg -s user -- wsl.exe -d Debian -e /home/gfoster/.local/state/home-manager/gcroots/current-home/home-path/bin/kg-server
 ```
 
-Point at `~/.nix-profile/bin/` wrappers, never at the `/nix/store/<hash>/` paths
-that appear in `~/.claude.json` — the hash changes on every `hms` and the
-Windows config silently breaks.
+(The flake already generates these entries; this is the by-hand shape.) Point
+at the active generation's `home-path/bin/`, never at the `/nix/store/<hash>/`
+paths that appear in `~/.claude.json` — the hash changes on every `hms` and the
+Windows config silently breaks — and not at `~/.nix-profile/bin/` either: it is
+missing for the 8-46 s of every switch (`nix profile remove`, then a separate
+install), so anything launched in that window fails with exit 127.
 
 The backing services do not auto-start. `wsl.exe` boots the distro but not the
 containers: Qdrant (`:6333`) and SearXNG (`:8888`) need `docker compose up -d`
