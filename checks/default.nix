@@ -124,6 +124,7 @@ import ./tmux-helper.nix {inherit pkgs;}
       inherit pkgs;
       ollamaUnit = homeConfigs."${user.username}@${system}".config.systemd.user.services.ollama;
       kgHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.promptRecallHookPackage;
+      kgSessionHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.sessionStartHookPackage;
     }
     // import ./service-binds.nix {
       inherit pkgs;

@@ -119,6 +119,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `ollama-unit-path-is-store-only` | the Ollama unit's `PATH` is store-only, never a baked interactive one |
 | `ollama-unit-exports-driver-libs` | the Ollama unit exports `LD_LIBRARY_PATH` so the GPU is actually used |
 | `kg-recall-hook-probes-before-spending` | the kg recall hook probes the embedder first, reports failure, and never blocks the prompt |
+| `kg-read-hooks-stay-in-budget` | both kg read hooks, run against a fake backend that answers the probe and then stalls, give up within a few seconds; a hard failure or a second timeout trips the circuit breaker, after which they cost ~0s and ask the backend nothing; `resume`/`fork` only probe |
 | `ci-emacs-gate` | `build-home` has no job-level `if` (that is what made it skip on every PR), exactly one of its steps runs `verify.sh`, and nothing in `ci.yml` runs Emacs with `--batch` |
 | `emacs-report-framing` | nothing `verify.el` captures can write the report's framing: the real writer is run over text shaped like a `=== PASS` banner and exactly one column-0 banner may come out |
 | `lint-tools-pinned` | no lint step and no line of `verify.sh` resolves a tool through `nixpkgs#`, and `verify.sh` never uses `--impure` |
@@ -140,7 +141,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (23 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (27 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough

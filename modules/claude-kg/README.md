@@ -3,7 +3,7 @@
 A local, offline knowledge-graph "shared memory" for every Claude Code session on this
 machine, plus auto-capture of durable facts at session end. Managed declaratively here;
 enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
-`my.claudeKg.image` (default `qdrant/qdrant:latest`) and `my.claudeKg.dockerBin`
+`my.claudeKg.image` (default: a `qdrant/qdrant@sha256:` digest pin) and `my.claudeKg.dockerBin`
 (default `/usr/bin/docker`).
 
 ## Pieces
@@ -17,7 +17,10 @@ enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
   - `kg-snapshot` — Qdrant snapshot + prune (run by the timer).
   - `kg-seed`, `kg-reembed` — maintenance helpers.
   `default.nix` additionally installs three wrappers so the hooks have stable
-  `~/.nix-profile/bin` names: `kg-session-start-hook`, `kg-prompt-recall-hook`,
+  names in the home-path bin directory the Windows side crosses into
+  (`~/.local/state/home-manager/gcroots/current-home/home-path/bin`, not
+  `~/.nix-profile/bin`, which is briefly empty during every switch):
+  `kg-session-start-hook`, `kg-prompt-recall-hook`,
   and `kg-capture-hook-win` — the last exists because Claude Code on Windows
   hands the hook a `C:\...` transcript path.
 - **`claude-md-section.md`** — the text merged into `~/.claude/CLAUDE.md`, so every
@@ -26,10 +29,18 @@ enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
   - registers `kg-server` via `my.claudeCode.mcpServers.claude-kg`, and wires all four
     Claude Code surfaces (merged into `~/.claude.json` by claude-code):
     `sessionEndCommands` → `kg-capture-hook` (the write side),
-    `sessionStartCommands` → `kg-session-start-hook` (timeout 45),
-    `userPromptSubmitCommands` → `kg-prompt-recall-hook` (timeout 60), and
+    `sessionStartCommands` → `kg-session-start-hook`,
+    `userPromptSubmitCommands` → `kg-prompt-recall-hook`, and
     `claudeMdSections` from `claude-md-section.md`. The last two are the READ side:
     they are why prior memory shows up in a session without anyone asking for it.
+  - bounds the two read-side hooks by a total deadline each —
+    `my.claudeKg.promptBudget` (6s) and `my.claudeKg.sessionStartBudget` (8s) —
+    from which their Claude Code timeouts are derived. `resume`/`fork` session
+    starts only probe the embedder; `compact` does nothing. After a hard backend
+    failure, or two recall timeouts in a row, both hooks skip the backends for
+    `my.claudeKg.breakerCooldown` (300s) and print a one-line notice instead;
+    `rm ~/.cache/claude-kg/read-hook-breaker` ends that early. `checks/ollama.nix` (`kg-read-hooks-stay-in-budget`) runs
+    both hooks against a stalling fake backend to hold them to it.
   - runs **Qdrant** as a `systemd --user` service (`qdrant.service`).
   - runs a daily snapshot via `kg-snapshot.service` + `.timer` (03:17).
 - **`src/`** — the Python/shell sources.
