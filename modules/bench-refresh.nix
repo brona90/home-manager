@@ -253,6 +253,19 @@ in {
 
     systemd.user.services.bench-refresh = {
       Unit.Description = "Rebuild the Bench from this machine and publish it";
+      # keep-old: a switch must NOT restart an in-flight run. Measured on
+      # 2026-11-30: the hourly timer started a run at 16:35:59, `hms' changed
+      # this unit, and sd-switch (0.6.4) stopped and restarted it at 16:37:20,
+      # then waited on the oneshot's start job. The run finished at 16:39:34 --
+      # 134s, past sd-switch's default 120s --timeout -- so activation died in
+      # reloadSystemd with "timed out waiting on channel" and every step after
+      # it (scottappAgents, searxngSettings, windowsBridge, the current-home GC
+      # root) never ran. A full run is 341s (see COST above), so ANY switch that
+      # overlaps one fails. With keep-old the in-flight run finishes on the old
+      # script and the next timer tick picks up the new unit; an hour's lag on
+      # a page refresh costs nothing. checks/switch-safety.nix enforces this for
+      # every timer-driven oneshot.
+      Unit."X-SwitchMethod" = "keep-old";
       Service = {
         Type = "oneshot";
         ExecStart = "${refresh}/bin/bench-refresh";

@@ -763,6 +763,16 @@ in {
       # Daily snapshot of all collections (replaces the old crontab entry).
       services.kg-snapshot = {
         Unit.Description = "claude-kg Qdrant snapshot + prune";
+        # keep-old, for the reason set out on bench-refresh in
+        # modules/bench-refresh.nix: sd-switch restarts an ACTIVE oneshot whose
+        # unit changed and then waits on it against a 120s --timeout, and a
+        # timeout aborts the rest of activation. This one is not always short.
+        # Measured from its journal: 2026-11-17 through 11-23 every run took
+        # 6m45s (03:17:50 -> 03:24:35/36); from 11-24 on, 9-22s. A switch inside
+        # a 6m45s run fails activation AND kills a snapshot half written;
+        # keep-old lets it finish and the next night's run uses the new unit.
+        # Enforced by checks/switch-safety.nix.
+        Unit."X-SwitchMethod" = "keep-old";
         Service = {
           Type = "oneshot";
           Environment = "CLAUDE_KG_DATA_DIR=${dataDir}";
