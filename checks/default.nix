@@ -141,6 +141,18 @@ import ./tmux-helper.nix {inherit pkgs;}
           ;
       };
     }
+    // import ./switch-safety.nix {
+      inherit lib pkgs;
+      # Every top-level generated user unit file, keyed by its file name. Taken
+      # from xdg.configFile -- where home-manager's systemd module puts them --
+      # so the guard reads the file sd-switch reads. The `[^/]+' excludes the
+      # <target>.wants/ symlinks, which are the same files again.
+      unitFiles =
+        lib.mapAttrs' (name: f: lib.nameValuePair (baseNameOf name) f.source)
+        (lib.filterAttrs
+          (name: _: builtins.match "systemd/user/[^/]+[.](service|timer)" name != null)
+          homeConfigs."${user.username}@${system}".config.xdg.configFile);
+    }
     // import ./branch-policy.nix {inherit pkgs;}
     // import ./mcp-servers.nix {inherit lib pkgs mcpServers;}
 )

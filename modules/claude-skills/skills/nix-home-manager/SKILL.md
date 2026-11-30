@@ -116,6 +116,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `services-bind-loopback-only` | the Qdrant and SearXNG units publish only on `127.0.0.1`/`[::1]` (neither authenticates; under mirrored networking a wildcard bind is the LAN) |
 | `services-images-pinned` | those units run an `@sha256:` digest, never a floating tag |
 | `services-on-dedicated-network` | those units run on the `claude-kg` user-defined network their own `ExecStartPre` creates, never the default bridge (whose `docker0` once vanished under them) |
+| `timer-oneshots-keep-old-on-switch` | every user service that a `.timer` starts and that is `Type=oneshot` declares `X-SwitchMethod=keep-old` in its generated unit file, so a switch never restarts an in-flight run and waits on it past sd-switch's 120 s timeout (bench-refresh, 134 s, aborted activation on 2026-11-30) |
 | `ollama-unit-path-is-store-only` | the Ollama unit's `PATH` is store-only, never a baked interactive one |
 | `ollama-unit-exports-driver-libs` | the Ollama unit exports `LD_LIBRARY_PATH` so the GPU is actually used |
 | `ollama-unit-pins-gpu-library` | the Ollama unit pins `OLLAMA_LLM_LIBRARY` to a GPU library the bundle really ships, and its `ExecStartPre` warm-up, run in the sandbox, opens that same `libggml-cuda.so`, exits 0 with no GPU, and fits a `TimeoutStartSec` above systemd's 90 s (unpinned, boot-time discovery lost every CUDA probe and served on the CPU at 4 of 12 starts) |
@@ -144,7 +145,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (30 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (31 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough
