@@ -241,7 +241,8 @@ This repo is designed to be easily forked:
 │   ├── ollama.nix         # ollama-unit-path-is-store-only,
 │   │                      #   ollama-unit-exports-driver-libs,
 │   │                      #   kg-recall-hook-probes-before-spending,
-│   │                      #   kg-read-hooks-stay-in-budget (+ kg-stalling-backend.py)
+│   │                      #   kg-read-hooks-stay-in-budget (+ kg-stalling-backend.py),
+│   │                      #   ollama-models-pins-embedder-resident
 │   ├── service-binds.nix  # services-bind-loopback-only, services-images-pinned,
 │   │                      #   services-on-dedicated-network
 │   ├── shell-scripts.nix  # background-jobs-close-fds, devshell-hook-lint
@@ -1032,7 +1033,7 @@ The CI is fork-friendly - lint and check always run, push operations only run if
 
 `nix flake check` builds these. Each one encodes a bug that already happened, so
 none of them is a style preference — if one fails, read what it caught rather
-than relaxing it. The twenty-six guards below are defined on `x86_64-linux` only,
+than relaxing it. The twenty-nine guards below are defined on `x86_64-linux` only,
 because the content they guard is identical across systems; the two
 tmux-helper builds run on every system.
 
@@ -1067,6 +1068,7 @@ documents the whole interface a guard file is handed.
 | `ollama-unit-exports-driver-libs` | The unit losing `LD_LIBRARY_PATH`. The bundled CUDA runners reach the host's `libcuda.so.1` only through it, and it is deliberately not in the store because the userspace driver must match the kernel one. Without it every model silently falls back to CPU — measured at 0.3 tok/s against 83.4 tok/s for `qwen2.5:7b` |
 | `kg-recall-hook-probes-before-spending` | The knowledge-graph recall hook going back to discovering a dead embedder 123s later instead of 2s earlier. The original was `kg recall … 2>/dev/null \| jq … \|\| true` followed by "empty means nothing found": three silencers on one line. Measured against an unreachable embedder it blocked **123.5s and exited 0 with zero bytes**, indistinguishable from success and longer than the hook's whole 60s budget. Also refuses `exit 2`, which would *block* the user's prompt |
 | `kg-read-hooks-stay-in-budget` | The read-side hooks going back to costing tens of seconds per prompt. Every step was bounded, but by a 2s probe plus a 45s recall (and an unbounded `kg stats` at session start), and the sum is what the user waited on: over two weeks the Windows prompt hook's p50 was **46s**, nearly every prompt blocking 45s and injecting nothing, and 10 of 34 session starts were cancelled at 45s. The guard *runs* both installed hooks against a backend that answers the probe and stalls on everything else, and requires the prompt hook to give up within 9s, the session-start within 11s, a single timeout NOT to open the breaker but a second one or a hard failure to, an open breaker to cost under 1.5s without touching the backend, and `resume`/`fork` to do no more than probe |
+| `ollama-models-pins-embedder-resident` | The embedder going back to being loaded on demand. It runs the real `ollama-pull-models` script against a fake Ollama in the sandbox and requires an `/api/embed` with `keep_alive: -1` for every `my.ollama.residentModels` entry. In 2026-11 the embedder cold-started 196 times (p50 9.4s, max 164s); a hook killed at 45s made Ollama abort the load, so the next prompt paid it again — 30 of 69 embeds on 11-28 ended 499/400 |
 | `services-bind-loopback-only` | The Qdrant or SearXNG unit publishing a port anywhere but `127.0.0.1`/`[::1]`, or using `--network host` / `--publish-all`. Both were found on `0.0.0.0` and `[::]`; neither authenticates, and under WSL mirrored networking the distro's wildcard address is the LAN too. Reads the rendered `ExecStart`, and fails if it finds no publish at all rather than passing having checked nothing |
 | `services-images-pinned` | Those units running a floating tag instead of an `@sha256:` digest. With `:latest` the running version is whatever the daemon last pulled, recorded nowhere |
 | `services-on-dedicated-network` | Those units falling back to Docker's default `bridge` (or `host`/`none`), or naming a network their own `ExecStartPre` does not create. On 2026-11-23 the `docker0` interface vanished while dockerd kept using it: both services went dark from WSL and Windows alike, and no new default-bridge container could start. User-defined bridges survived (`lib/docker-network.nix`) |

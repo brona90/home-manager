@@ -123,6 +123,8 @@ import ./tmux-helper.nix {inherit pkgs;}
     // import ./ollama.nix {
       inherit pkgs;
       ollamaUnit = homeConfigs."${user.username}@${system}".config.systemd.user.services.ollama;
+      ollamaModelsUnit = homeConfigs."${user.username}@${system}".config.systemd.user.services.ollama-models;
+      inherit (homeConfigs."${user.username}@${system}".config.my.ollama) residentModels;
       kgHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.promptRecallHookPackage;
       kgSessionHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.sessionStartHookPackage;
     }
