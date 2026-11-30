@@ -23,6 +23,7 @@ Config via env vars:
   OLLAMA_URL    (default http://localhost:11434)
   EMBED_MODEL   (default nomic-embed-text)
   EMBED_DIM     (default 768; must match the model — 1024 for mxbai-embed-large)
+  EMBED_KEEP_ALIVE (default -1 = keep the embedder loaded forever; see _embed)
 """
 from __future__ import annotations
 
@@ -34,7 +35,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from mcp.server.mcpserver import MCPServer
+
+# NOTE: `mcp` is deliberately NOT imported at module level; see _tool below.
 
 # Quiet per-request INFO logs (keeps the CLI clean and MCP stdout uncluttered).
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -70,11 +72,81 @@ DOCUMENTS = "documents"
 # Deterministic namespace so the same name always maps to the same point id (=> upsert/dedupe).
 NS = uuid.UUID("6e6b1f2a-0000-4000-8000-c1a0de000001")
 
-# mcp 2.x: FastMCP was renamed MCPServer (mcp.server.fastmcp now raises on import).
-# version is passed explicitly because an unversioned 2.x server reports "" in
-# serverInfo, where 1.x used to report the SDK's own version.
-mcp = MCPServer("claude-kg", version="1.0.0")
-_http = httpx.Client(timeout=120.0)  # generous: first embed cold-loads the model (~50s)
+
+def _keep_alive(raw: str):
+    """Ollama takes keep_alive as a number of seconds (-1 = forever) or a duration
+    string ("30m"). A bare integer must go over the wire as a JSON number."""
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+EMBED_KEEP_ALIVE = _keep_alive(os.environ.get("EMBED_KEEP_ALIVE", "-1"))
+
+# The MCP SDK is imported by the MCP server only, never by the `kg` CLI that the
+# recall hooks run. MEASURED on this box (python -X importtime, 2026-11-30):
+# `import kg_server` cost 2.2-4.2s, 3.1s of it inside `mcp` (pydantic models for
+# the whole protocol), against 0.1s for a bare interpreter -- and the prompt
+# hook runs `kg recall` in a fresh process on EVERY prompt, under a 45s ceiling.
+# The CLI calls these functions directly and never needs the protocol layer.
+#
+# So the tools are collected here and registered on first access to
+# `kg_server.mcp` (PEP 562 module __getattr__). kg-server's __main__, the
+# package installCheck (`kg_server.mcp.list_tools()`) and checks/mcp-servers.nix
+# all go through that attribute, so they still see every tool.
+# tests/test_resident_embedder.py fails if `import kg_cli` loads `mcp` again.
+_TOOLS: list = []
+
+
+def _tool(fn):
+    _TOOLS.append(fn)
+    return fn
+
+
+_server = None
+_server_lock = threading.Lock()
+
+
+def _build_server():
+    global _server
+    with _server_lock:
+        if _server is None:
+            # mcp 2.x: FastMCP was renamed MCPServer (mcp.server.fastmcp now raises
+            # on import). version is passed explicitly because an unversioned 2.x
+            # server reports "" in serverInfo, where 1.x used to report the SDK's
+            # own version.
+            from mcp.server.mcpserver import MCPServer
+            server = MCPServer("claude-kg", version="1.0.0")
+            for fn in _TOOLS:
+                server.tool()(fn)
+            _server = server
+    return _server
+
+
+def __getattr__(name: str):
+    if name == "mcp":
+        return _build_server()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Connect timeouts are short and separate from read timeouts. Under WSL2 a
+# connection to an unbound or black-holed localhost port is NOT refused
+# promptly -- it hangs ~123s (measured; see modules/claude-kg/default.nix) --
+# and with a single 120s timeout a dead backend looked exactly like a slow one.
+# From 2026-11-13 to 11-22 the recall hook reported ~230 timeouts while
+# Ollama's journal shows its /api/tags probe answering and NOT ONE /api/embed
+# arriving: the hang was before the embed, in the first Qdrant call. A
+# 5s connect bound turns that into a one-line error (kg_cli._diagnose).
+#
+# Reads differ per backend. Qdrant answers this graph's queries in
+# milliseconds, so 30s is already pathological. Ollama legitimately needs
+# longer when the embedder is cold (runner start p50 9.4s, max 164s in the
+# 2026-11 journal), so it keeps the old 120s; _embed below is what makes cold
+# loads rare rather than per-prompt.
+CONNECT_TIMEOUT = 5.0
+_http = httpx.Client(timeout=httpx.Timeout(30.0, connect=CONNECT_TIMEOUT))         # Qdrant
+_embed_http = httpx.Client(timeout=httpx.Timeout(120.0, connect=CONNECT_TIMEOUT))  # Ollama
 _init_done = False
 # mcp 2.x runs sync (`def`) tools on worker threads, concurrently. Two first
 # calls could then both find a collection missing and both PUT it, and the loser
@@ -130,7 +202,25 @@ def _create_missing_collections() -> None:
 
 def _embed(text: str, kind: str = "query") -> list[float]:
     # Apply the model's task prefix; `kind` is "query" for searches, "document" for
-    # anything we store. keep_alive keeps the model resident so embeds stay fast (~ms).
+    # anything we store.
+    #
+    # keep_alive is -1 (never unload) by default, NOT a duration. It used to be
+    # "30m", so the first prompt after half an hour idle paid a cold load of the
+    # embedder -- and a cold load on this box is not the "~50s once" it was
+    # assumed to be. From the ollama journal, 2026-11-01..30: 196 runner starts
+    # for a 274 MiB model; "llama-server started in" p50 9.4s, p90 22s, max 164s;
+    # `llama-server --version` ALONE takes 7-9s to exec here; and every load is
+    # preceded by a GPU-discovery run that hits its watchdog. Add the CLI start
+    # and the wsl.exe crossing and a cold prompt overruns the hook's 45s
+    # timeout. Worse, Ollama ABORTS a load whose client disconnects ("client
+    # connection closed before llama-server finished loading, aborting load",
+    # HTTP 499), so the killed hook left the model unloaded and the NEXT prompt
+    # started from zero again: 30 of 69 embeds on 2026-11-28 ended 499/400 at
+    # ~42s. Resident, the model costs ~310 MiB of VRAM on a 24 GiB card; warm
+    # embeds measure 0.13-0.15s. Every request must say -1, because Ollama
+    # resets a model's expiry to whatever the latest request asked for.
+    # modules/ollama's ollama-models unit loads it with the same -1 at boot, so
+    # not even the first prompt pays.
     prefix = DOC_PREFIX if kind == "document" else QUERY_PREFIX
     # Use the modern /api/embed, NOT the legacy /api/embeddings. The legacy endpoint
     # does not truncate: once an entity's text (name + type + every observation) passes
@@ -141,9 +231,9 @@ def _embed(text: str, kind: str = "query") -> list[float]:
     # returns L2-normalised vectors. Normalisation is harmless here because both
     # vector collections use Cosine distance, and `kg-reembed` rewrites every stored
     # vector through this same path so the store stays uniform.
-    r = _http.post(f"{OLLAMA_URL}/api/embed",
-                   json={"model": EMBED_MODEL, "input": prefix + text,
-                         "truncate": True, "keep_alive": "30m"})
+    r = _embed_http.post(f"{OLLAMA_URL}/api/embed",
+                         json={"model": EMBED_MODEL, "input": prefix + text,
+                               "truncate": True, "keep_alive": EMBED_KEEP_ALIVE})
     r.raise_for_status()
     return r.json()["embeddings"][0]
 
@@ -323,7 +413,7 @@ def _hybrid(query: str, limit: int) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # entity tools
 # --------------------------------------------------------------------------- #
-@mcp.tool()
+@_tool
 def kg_upsert_entity(name: str, entity_type: str, observations: list[str], source: str = "") -> str:
     """Create or replace an entity (a named node) in the knowledge graph.
 
@@ -340,7 +430,7 @@ def kg_upsert_entity(name: str, entity_type: str, observations: list[str], sourc
     return f"Upserted entity '{name}' ({entity_type}) with {len(obs)} observation(s)."
 
 
-@mcp.tool()
+@_tool
 def kg_add_observations(name: str, observations: list[str], source: str = "") -> str:
     """Append new observations (facts) to an existing entity and re-embed it.
 
@@ -358,7 +448,7 @@ def kg_add_observations(name: str, observations: list[str], source: str = "") ->
     return f"Added {len(new)} new observation(s) to '{name}' (now {len(merged)} total)."
 
 
-@mcp.tool()
+@_tool
 def kg_relate(source: str, relation: str, target: str) -> str:
     """Add a directed, labeled edge: (source) -[relation]-> (target).
 
@@ -376,7 +466,7 @@ def kg_relate(source: str, relation: str, target: str) -> str:
     return f"Related: ({source}) -[{relation}]-> ({target})."
 
 
-@mcp.tool()
+@_tool
 def kg_search(query: str, limit: int = 5) -> list[dict[str, Any]]:
     """Hybrid search over entities (semantic + keyword). Returns the best matches.
 
@@ -386,7 +476,7 @@ def kg_search(query: str, limit: int = 5) -> list[dict[str, Any]]:
     return _hybrid(query, _clamp(limit, 1, 50))
 
 
-@mcp.tool()
+@_tool
 def kg_recall(query: str, limit: int = 5, depth: int = 1) -> dict[str, Any]:
     """Hybrid recall: rank the most relevant entities by semantic + keyword search, then
     expand the graph `depth` hops around them so you get the matching facts AND context.
@@ -426,7 +516,7 @@ def kg_recall(query: str, limit: int = 5, depth: int = 1) -> dict[str, Any]:
     return {"query": query, "seeds": seeds, "related": related, "edges": edges}
 
 
-@mcp.tool()
+@_tool
 def kg_get(name: str) -> dict[str, Any]:
     """Fetch one entity by exact name, including its outgoing and incoming relations."""
     _ensure_collections()
@@ -445,7 +535,7 @@ def kg_get(name: str) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@_tool
 def kg_neighbors(name: str, depth: int = 1) -> dict[str, Any]:
     """Traverse the graph outward from an entity up to `depth` hops.
 
@@ -476,7 +566,7 @@ def kg_neighbors(name: str, depth: int = 1) -> dict[str, Any]:
     return {"root": name, "entities": sorted(visited), "edges": edges}
 
 
-@mcp.tool()
+@_tool
 def kg_merge(source_name: str, target_name: str) -> str:
     """Merge one entity into another: combine observations, repoint every relation from
     `source_name` onto `target_name`, then delete `source_name`.
@@ -518,7 +608,7 @@ def kg_merge(source_name: str, target_name: str) -> str:
             f"{len(merged_obs)} observation(s), {moved} relation(s) repointed.")
 
 
-@mcp.tool()
+@_tool
 def kg_find_duplicates(threshold: float = 0.92, limit: int = 20) -> list[dict[str, Any]]:
     """Find probable duplicate entities — pairs whose embeddings are more similar than
     `threshold` (cosine, 0–1). Review the pairs, then clean up with kg_merge.
@@ -548,7 +638,7 @@ def kg_find_duplicates(threshold: float = 0.92, limit: int = 20) -> list[dict[st
     return pairs[:limit]
 
 
-@mcp.tool()
+@_tool
 def kg_delete_entity(name: str) -> str:
     """Delete an entity and every relation that touches it."""
     _ensure_collections()
@@ -559,7 +649,7 @@ def kg_delete_entity(name: str) -> str:
     return f"Deleted entity '{name}' and its relations."
 
 
-@mcp.tool()
+@_tool
 def kg_forget_observations(name: str, substrings: list[str]) -> str:
     """Retract observations from an entity by case-insensitive substring match, then re-embed.
 
@@ -590,7 +680,7 @@ def kg_forget_observations(name: str, substrings: list[str]) -> str:
 # --------------------------------------------------------------------------- #
 # document RAG tools (separate collection from the curated graph)
 # --------------------------------------------------------------------------- #
-@mcp.tool()
+@_tool
 def kg_ingest_document(name: str, text: str, source: str = "",
                        chunk_chars: int = 1200, overlap: int = 200) -> str:
     """Chunk, embed, and store a free-text document for retrieval (RAG).
@@ -617,7 +707,7 @@ def kg_ingest_document(name: str, text: str, source: str = "",
     return f"Ingested document '{name}' as {len(points)} chunk(s)."
 
 
-@mcp.tool()
+@_tool
 def kg_search_documents(query: str, limit: int = 5) -> list[dict[str, Any]]:
     """Semantic search over ingested documents. Returns the most relevant chunks."""
     _ensure_collections()
@@ -628,7 +718,7 @@ def kg_search_documents(query: str, limit: int = 5) -> list[dict[str, Any]]:
              "score": round(h["score"], 4)} for h in res["points"]]
 
 
-@mcp.tool()
+@_tool
 def kg_stats() -> dict[str, Any]:
     """Return counts of entities, relations, and document chunks currently stored."""
     _ensure_collections()
@@ -640,4 +730,4 @@ def kg_stats() -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    mcp.run()
+    _build_server().run()
