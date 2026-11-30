@@ -22,6 +22,8 @@ Usage (via the `kg` wrapper on PATH, or `uv run kg_cli.py`):
 import json
 import sys
 
+import httpx
+
 import kg_server as kg
 
 
@@ -29,7 +31,46 @@ def _pp(obj):
     print(json.dumps(obj, indent=2, ensure_ascii=False))
 
 
+def _diagnose(exc: httpx.HTTPError) -> str:
+    """One line naming the backend that failed and how.
+
+    The recall hooks surface the first 300 bytes of this program's stderr. A
+    Python traceback spends all 300 on "Traceback (most recent call last):
+    File /nix/store/..." and never reaches the exception, so a dead Qdrant, a
+    stalled embedder and a missing model all read the same. This line is what
+    the user sees instead.
+    """
+    try:
+        url = str(exc.request.url)
+    except RuntimeError:  # an HTTPError raised without a request attached
+        url = ""
+    if url.startswith(kg.OLLAMA_URL):
+        backend = f"embedder (Ollama, {kg.OLLAMA_URL}, model {kg.EMBED_MODEL})"
+    elif url.startswith(kg.QDRANT_URL):
+        backend = f"Qdrant ({kg.QDRANT_URL})"
+    else:
+        backend = url or "backend"
+    if isinstance(exc, httpx.ConnectTimeout):
+        how = f"did not accept a connection within {kg.CONNECT_TIMEOUT:g}s"
+    elif isinstance(exc, httpx.TimeoutException):
+        how = "accepted the connection, then did not answer in time"
+    elif isinstance(exc, httpx.HTTPStatusError):
+        body = exc.response.text.strip().replace("\n", " ")[:160]
+        how = f"answered HTTP {exc.response.status_code}: {body}"
+    else:
+        how = f"failed: {type(exc).__name__}: {exc}"
+    return f"claude-kg: {backend} {how}"
+
+
 def main(argv: list[str]) -> int:
+    try:
+        return _run(argv)
+    except httpx.HTTPError as exc:
+        print(_diagnose(exc), file=sys.stderr)
+        return 1
+
+
+def _run(argv: list[str]) -> int:
     if not argv:
         print(__doc__)
         return 1

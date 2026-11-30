@@ -18,12 +18,19 @@
 #                 source, so the guard sees what activation would write.
 #   kgHook     -- the built kg-prompt-recall-hook package, likewise, so the
 #                 guard reads the script that actually gets installed.
+#   kgSessionHook -- the built kg-session-start-hook package, likewise.
+#   ollamaModelsUnit -- the rendered ollama-models oneshot, likewise; its
+#                 ExecStart is the built ollama-pull-models script.
+#   residentModels   -- my.ollama.residentModels from the same configuration.
 #
 # Paths are relative to THIS file, so anything at the repo root reads `../`.
 {
   pkgs,
   ollamaUnit,
   kgHook,
+  kgSessionHook,
+  ollamaModelsUnit,
+  residentModels,
 }: let
   unitEnv = builtins.concatStringsSep "\n" (ollamaUnit.Service.Environment or []);
 in {
@@ -152,7 +159,10 @@ in {
 
     # 3. The recall itself must be bounded too, for the one case the probe
     #    cannot catch: a server that accepts the connection and then hangs.
-    if ! printf '%s' "$stmt" | grep -q 'timeout [0-9]'; then
+    #    The bound may be a literal or the remaining budget in a variable,
+    #    optionally with a kill grace; kg-read-hooks-stay-in-budget below is
+    #    what proves the bound actually holds.
+    if ! printf '%s' "$stmt" | grep -qE 'timeout (-k [0-9]+ )?("?\$|[0-9])'; then
       fail '`kg recall` is not wrapped in a `timeout`.' \
         'The probe cannot catch a backend that answers and then stalls.'
     fi
@@ -196,4 +206,333 @@ in {
 
     touch $out
   '';
+
+  # Both read-side hooks stay inside a few seconds against a backend that is
+  # up and never answers -- and cost ~nothing once one has failed.
+  #
+  # The guard above reads the script. This one RUNS it, because the failure it
+  # exists for was invisible to reading: every step was bounded, the probe
+  # passed, the recall had a `timeout', and still nearly every prompt for two
+  # weeks blocked for 45s and injected nothing, because the bounds were big and
+  # they added up. A grep for `timeout' passes on `timeout 45'. Only a clock
+  # can tell 6s from 45s.
+  #
+  # Each case runs the INSTALLED hook (the package activation puts in the
+  # profile) with OLLAMA_URL and QDRANT_URL pointed at
+  # kg-stalling-backend.py, which answers the liveness questions and stalls on
+  # everything else -- the "embedder answering" timeout, exactly. The real
+  # `kg' CLI runs against it: nothing in the hook is stubbed.
+  #
+  # The ceilings are this guard's own numbers, NOT the module's options, on
+  # purpose. Read from the options, raising promptBudget back to 45 would move
+  # the bar with it and pass. They are the promise: a per-prompt cost of a
+  # few seconds (promptBudget 6 + 1s kill grace + 2s of slack), a session
+  # start a little more, and a tripped breaker under a second and a half. The
+  # slack is not generosity: with the load average at 29 a TERMed Python took
+  # 2s to die and the hook came in at 7.0s, so a ceiling of budget + 1 would
+  # fail on a busy machine for reasons this guard does not care about. 9s
+  # against a 45s regression leaves no room for doubt either way.
+  #
+  # The timing cases also require the hook to report that its deadline cut
+  # `kg recall' off, so a hook that simply skipped the recall cannot pass them
+  # vacuously; the skip cases (breaker open, resume, fork) read the backend's
+  # request log, so a hook that "skipped" while still sending requests cannot
+  # pass them either.
+  #
+  # MUTATION MATRIX, 2026-11-30. Each mutant replaced one anchor in a pristine
+  # copy of modules/claude-kg/default.nix, this guard was built alone and its
+  # exit code read, and the file was restored and its sha256 compared before
+  # the next case. Twelve cases, all correct:
+  #
+  #   MUTANT                                          CAUGHT BY
+  #   none (control)                                  nothing: PASSES   (0)
+  #   promptBudget default 6 -> 45                    A: took 45.1s     (1)
+  #   prompt recall back to a fixed 45s ceiling       A: took 45.2s     (1)
+  #   cap_secs yields 0 (= NO limit, timeout & curl)  A: took 124.9s    (1)
+  #   breaker stamp never written                     A: 0 strikes      (1)
+  #   one timeout counts as a hard failure            A: 2 strikes      (1)
+  #   prompt hook ignores an open breaker             B: took 6.2s      (1)
+  #   breaker notice exits 2 (blocks the prompt)      B: exit 2         (1)
+  #   resume/fork treated like startup                C: took 8.2s      (1)
+  #   session-start recall back to a fixed 30s        D: took 31.1s     (1)
+  #   expired breaker still honoured                  F: no retry       (1)
+  #   missing model counted as one strike             G: not tripped    (1)
+  #
+  # Three mutants first had to be REWRITTEN to be well-formed: `if false',
+  # dropping the `timeout' wrapper, and a literal `timeout 30' each left a
+  # variable unused or code unreachable, so shellcheck failed the hook's own
+  # build and the guard "failed" without ever running. That is a build error,
+  # not a detection, and was not counted. The two 45s rows are the pair that
+  # matters most: kg-recall-hook-probes-before-spending above PASSES the
+  # fixed-45s mutant, because a `timeout' wrapper is present -- which is
+  # exactly how the 45s stall shipped. Only this guard's clock refuses it.
+  #
+  # To re-run one: mutate the anchor, then
+  #   nix build .#checks.x86_64-linux.kg-read-hooks-stay-in-budget --no-link; echo $?
+  # and read the exit code; put the file back and compare its digest.
+  kg-read-hooks-stay-in-budget =
+    pkgs.runCommand "kg-read-hooks-stay-in-budget" {
+      nativeBuildInputs = [pkgs.python3 pkgs.git pkgs.coreutils pkgs.gnugrep];
+    } ''
+      prompt_hook=${kgHook}/bin/kg-prompt-recall-hook
+      session_hook=${kgSessionHook}/bin/kg-session-start-hook
+
+      PROMPT_CEILING_MS=9000
+      SESSION_CEILING_MS=11000
+      SKIP_CEILING_MS=1500
+
+      fail() {
+        echo "GUARD: $1"
+        shift
+        for line in "$@"; do echo "       $line"; done
+        echo '       --- hook stdout ---'; cat "$hook_out" 2>/dev/null || true
+        echo '       --- hook stderr ---'; cat "$hook_err" 2>/dev/null || true
+        echo '       --- backend requests ---'; cat "$req_log" 2>/dev/null || true
+        exit 1
+      }
+
+      export HOME="$TMPDIR/home"
+      mkdir -p "$HOME"
+      unset XDG_CACHE_HOME
+      # kg_server builds its httpx client at import, and stdenv's
+      # SSL_CERT_FILE names a file that does not exist; see package.nix.
+      unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+      breaker="$HOME/.cache/claude-kg/read-hook-breaker"
+      # Absolute, because the builder cds into a repository below and the
+      # fake backend keeps the cwd it was started in. NOT named out/err/log:
+      # $out is this derivation's own output path.
+      req_log="$TMPDIR/requests.log"
+      hook_out="$TMPDIR/hook.out"
+      hook_err="$TMPDIR/hook.err"
+
+      : > "$req_log"
+      python3 ${./kg-stalling-backend.py} "$TMPDIR/port" "$req_log" &
+      srv=$!
+      trap 'kill "$srv" 2>/dev/null || true' EXIT
+      for _ in $(seq 1 100); do
+        [ -s "$TMPDIR/port" ] && break
+        sleep 0.1
+      done
+      [ -s "$TMPDIR/port" ] || fail 'the fake backend never bound a port.'
+      port=$(cat "$TMPDIR/port")
+      export OLLAMA_URL="http://127.0.0.1:$port"
+      export QDRANT_URL="http://127.0.0.1:$port"
+
+      # A repository, so the session-start hook has a seed and runs recall.
+      git init -q "$TMPDIR/repo"
+      cd "$TMPDIR/repo"
+
+      # run HOOK JSON -> rc, ms; stdout/stderr in hook_out/hook_err; requests in req_log.
+      run() {
+        : > "$req_log"
+        rm -f "$hook_out" "$hook_err"
+        local s e
+        s=$(date +%s%3N)
+        rc=0
+        printf '%s' "$2" | "$1" > "$hook_out" 2> "$hook_err" || rc=$?
+        e=$(date +%s%3N)
+        ms=$((e - s))
+        echo "  $(basename "$1") $2 -> rc=$rc in ''${ms}ms"
+      }
+      asked() { grep -c . "$req_log" || true; }
+      # Proof the recall itself was started and then cut off by the deadline,
+      # rather than skipped (which would make any timing vacuous). Read from
+      # the hook's own report, NOT from the request log: on a loaded machine
+      # (load average 29 while this was written) the recall's Python import
+      # alone can outlast the budget, so "kg reached the backend" is a fact
+      # about the machine, while "the hook's deadline cut kg recall off" is
+      # the property under test.
+      cut_off() { grep -q 'did not finish inside the' "$1"; }
+
+      prompt='{"prompt":"how do the knowledge graph read hooks behave"}'
+
+      # The strike count in the stamp, or 0 with no stamp.
+      strikes() {
+        local e k r
+        e=""
+        k=0
+        [ -r "$breaker" ] || { echo 0; return; }
+        { read -r e k r || true; } < "$breaker"
+        echo "''${k:-0}"
+      }
+
+      # A. Prompt, backend stalls after the probe. Bounded, non-blocking,
+      #    reported, the recall really was attempted, and ONE strike recorded.
+      rm -f "$breaker"
+      run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "A: prompt hook exited $rc on a stalled recall; want 1 (non-blocking, reported)." \
+        'exit 0 hides the failure; exit 2 BLOCKS the user prompt.'
+      [ "$ms" -le "$PROMPT_CEILING_MS" ] || fail "A: prompt hook took ''${ms}ms against a stalled backend (ceiling ''${PROMPT_CEILING_MS}ms)." \
+        'This is the 45s-per-prompt failure. The hook must give up within its budget.'
+      cut_off "$hook_err" || fail 'A: the prompt hook did not report on stderr that the budget cut its recall off,' \
+        'so either it never attempted the recall (and its timing proves nothing) or it hid why.'
+      [ "$(strikes)" -eq 1 ] || fail "A: one recall timeout left $(strikes) strike(s) in the breaker; want exactly 1."
+
+      # A2. One timeout is jitter, not an outage: the next prompt must try
+      #     again (still bounded), and its timeout is what trips the breaker.
+      #     This is the allow direction -- a breaker that opened on any
+      #     failure would pass B below and fail here.
+      run "$prompt_hook" "$prompt"
+      if [ "$(asked)" -eq 0 ] || ! cut_off "$hook_err"; then
+        fail 'A2: a single slow recall opened the breaker; it must take two.' \
+          'Measured live, the same recall took 3.6s then 6.4s a minute apart.'
+      fi
+      [ "$ms" -le "$PROMPT_CEILING_MS" ] || fail "A2: prompt hook took ''${ms}ms (ceiling ''${PROMPT_CEILING_MS}ms)."
+      [ "$(strikes)" -ge 2 ] || fail 'A2: a second consecutive timeout did not trip the breaker.' \
+        'Without it the same budget is spent again on every following prompt.'
+
+      # B. Prompt again, breaker open. ~0s, says so, asks the backend nothing.
+      run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "B: prompt hook exited $rc with the breaker open; want 1 (non-blocking, reported)."
+      [ "$ms" -le "$SKIP_CEILING_MS" ] || fail "B: prompt hook took ''${ms}ms with the breaker open (ceiling ''${SKIP_CEILING_MS}ms)."
+      [ "$(asked)" -eq 0 ] || fail 'B: prompt hook contacted the backend while the breaker was open.'
+      [ "$(grep -c . "$hook_err" || true)" -eq 1 ] || fail 'B: the breaker notice must be exactly one line on stderr.'
+
+      # C. Resume and fork: primer + probe only. No counts, no recall.
+      for src in resume fork; do
+        rm -f "$breaker"
+        run "$session_hook" "{\"source\":\"$src\"}"
+        [ "$rc" -eq 0 ] || fail "C: session-start ($src) exited $rc; SessionStart must exit 0 or its stdout is discarded."
+        grep -q 'is ACTIVE' "$hook_out" || fail "C: session-start ($src) did not print the primer."
+        [ "$ms" -le "$SKIP_CEILING_MS" ] || fail "C: session-start ($src) took ''${ms}ms (ceiling ''${SKIP_CEILING_MS}ms)."
+        [ "$(grep -vc ' /api/tags$' "$req_log" || true)" -eq 0 ] || fail "C: session-start ($src) did more than probe the embedder." \
+          'The resumed transcript already carries the stats and digest.'
+      done
+
+      # D. Startup, recall stalls. Bounded, primer and counts injected,
+      #    exit 0, and a strike recorded.
+      rm -f "$breaker"
+      run "$session_hook" '{"source":"startup"}'
+      [ "$rc" -eq 0 ] || fail "D: session-start exited $rc; SessionStart must exit 0 or its stdout is discarded."
+      [ "$ms" -le "$SESSION_CEILING_MS" ] || fail "D: session-start took ''${ms}ms against a stalled recall (ceiling ''${SESSION_CEILING_MS}ms)." \
+        '10 of 34 Windows session starts were cancelled at 45s, losing the primer.'
+      grep -q 'is ACTIVE' "$hook_out" || fail 'D: session-start did not print the primer.'
+      grep -q 'Graph: 3 entities, 3 relations' "$hook_out" || fail 'D: session-start did not report the point counts.'
+      cut_off "$hook_out" || fail 'D: session-start did not report that the budget cut its recall off,' \
+        'so either it never attempted the recall (and its timing proves nothing) or it hid why.'
+      [ "$(strikes)" -ge 1 ] || fail 'D: a failed session-start recall left no strike in the breaker.'
+
+      # E. Startup with the breaker open: primer, notice, no backend.
+      printf '%s 2 test failure\n' "$(date +%s)" > "$breaker"
+      run "$session_hook" '{"source":"startup"}'
+      [ "$rc" -eq 0 ] || fail "E: session-start exited $rc with the breaker open; want 0."
+      [ "$ms" -le "$SKIP_CEILING_MS" ] || fail "E: session-start took ''${ms}ms with the breaker open (ceiling ''${SKIP_CEILING_MS}ms)."
+      grep -q 'is ACTIVE' "$hook_out" || fail 'E: session-start dropped the primer with the breaker open.'
+      [ "$(asked)" -eq 0 ] || fail 'E: session-start contacted the backend while the breaker was open.'
+
+      # F. A breaker older than the cooldown is ignored: the hook tries again.
+      printf '%s 2 old failure\n' "$(( $(date +%s) - 100000 ))" > "$breaker"
+      run "$prompt_hook" "$prompt"
+      [ "$(asked)" -ge 1 ] || fail 'F: an expired breaker still suppressed the backend; it must retry after the cooldown.'
+
+      # G. A HARD failure (here: the embedder lacks the model) trips the
+      #    breaker at once -- nothing about the next prompt will differ -- so
+      #    the very next run asks the backend nothing.
+      rm -f "$breaker"
+      EMBED_MODEL=no-such-model run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "G: prompt hook exited $rc on a missing model; want 1."
+      [ "$(strikes)" -ge 2 ] || fail 'G: a hard failure did not trip the breaker at once.'
+      EMBED_MODEL=no-such-model run "$prompt_hook" "$prompt"
+      [ "$(asked)" -eq 0 ] || fail 'G: after a hard failure the next prompt still contacted the backend.'
+
+      echo 'kg read hooks stay inside their budgets.'
+      touch $out
+    '';
+
+  # The embedder must be loaded at boot and pinned there, not on a prompt.
+  #
+  # Measured in the 2026-11 ollama journal: 196 cold starts of the 274 MiB
+  # embedder, "llama-server started in" p50 9.4s / max 164s, against a 45s
+  # recall budget -- and when the hook gave up, Ollama aborted the load, so
+  # the next prompt paid it again (30 of 69 embeds on 11-28 ended 499/400).
+  # kg_server.py now asks for keep_alive -1 on every embed; this guard covers
+  # the other half, the boot-time load that makes even the first prompt warm.
+  #
+  # BEHAVIOURAL, not a grep: it runs the very script the ollama-models unit
+  # executes against a fake Ollama on the sandbox's loopback and inspects the
+  # requests that arrive. A grep for "keep_alive" would pass on a comment, on
+  # a string the script never sends, or on a loop over an empty list.
+  ollama-models-pins-embedder-resident =
+    pkgs.runCommand "ollama-models-pins-embedder-resident" {
+      nativeBuildInputs = [pkgs.python3 pkgs.curl pkgs.coreutils];
+      script = ollamaModelsUnit.Service.ExecStart;
+      residentJson = builtins.toJSON residentModels;
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      if [ "$residentJson" = "[]" ]; then
+        fail 'my.ollama.residentModels is empty: nothing pins the embedder.' \
+          'Every prompt after an idle spell would pay a 10-160s cold load.'
+      fi
+
+      export HOME="$TMPDIR"
+      cat > fake.py <<'PY'
+      import http.server, json, sys
+      log = open(sys.argv[1], "a")
+      class H(http.server.BaseHTTPRequestHandler):
+          def _send(self, code, body=b""):
+              self.send_response(code)
+              self.send_header("content-type", "application/json")
+              self.send_header("content-length", str(len(body)))
+              self.end_headers()
+              if self.command != "HEAD":
+                  self.wfile.write(body)
+          def do_HEAD(self):
+              self._send(200)
+          def do_GET(self):
+              self._send(200, b'{"version":"0.0.0"}')
+          def do_POST(self):
+              raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+              log.write(json.dumps({"path": self.path, "body": raw.decode()}) + "\n")
+              log.flush()
+              if self.path == "/api/pull":
+                  self._send(200, b'{"status":"success"}\n')
+              elif self.path == "/api/embed":
+                  self._send(200, b'{"embeddings":[[0.1]]}')
+              else:
+                  self._send(404, b"{}")
+          def log_message(self, *a):
+              pass
+      http.server.ThreadingHTTPServer(("127.0.0.1", 11434), H).serve_forever()
+      PY
+      # Closed descriptors: a background job holding the builder's stdout
+      # would keep the build open after this script exits.
+      python3 fake.py requests.log </dev/null >server.log 2>&1 &
+      server=$!
+      trap 'kill $server 2>/dev/null || true' EXIT
+      up=0
+      for _ in $(seq 1 50); do
+        if curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then up=1; break; fi
+        sleep 0.2
+      done
+      [ "$up" -eq 1 ] || fail 'the fake Ollama never came up.' "$(cat server.log)"
+
+      rc=0
+      OLLAMA_HOST=127.0.0.1:11434 timeout 120 "$script" >run.log 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        fail "ollama-pull-models exited $rc against a healthy server:" "$(cat run.log)"
+      fi
+
+      python3 - "$residentJson" requests.log <<'PY'
+      import json, sys
+      want = json.loads(sys.argv[1])
+      reqs = [json.loads(l) for l in open(sys.argv[2])]
+      embeds = [json.loads(r["body"]) for r in reqs if r["path"] == "/api/embed"]
+      bad = []
+      for m in want:
+          hits = [e for e in embeds if e.get("model") == m]
+          if not hits:
+              bad.append(f"{m}: never loaded (no /api/embed request for it)")
+          elif not any(type(e.get("keep_alive")) is int and e["keep_alive"] == -1 for e in hits):
+              bad.append(f"{m}: loaded with keep_alive={hits[-1].get('keep_alive')!r}, not -1;"
+                         " Ollama will unload it and a prompt pays the reload")
+      if bad:
+          print("GUARD: ollama-models does not pin the resident models:")
+          for b in bad:
+              print("       " + b)
+          sys.exit(1)
+      print("ollama-models pins", want)
+      PY
+      touch $out
+    '';
 }

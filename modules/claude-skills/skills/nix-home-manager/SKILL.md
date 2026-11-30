@@ -118,7 +118,9 @@ bug — work out what it was protecting before you touch the guard itself.
 | `services-on-dedicated-network` | those units run on the `claude-kg` user-defined network their own `ExecStartPre` creates, never the default bridge (whose `docker0` once vanished under them) |
 | `ollama-unit-path-is-store-only` | the Ollama unit's `PATH` is store-only, never a baked interactive one |
 | `ollama-unit-exports-driver-libs` | the Ollama unit exports `LD_LIBRARY_PATH` so the GPU is actually used |
+| `ollama-models-pins-embedder-resident` | the boot-time `ollama-pull-models` script, run against a fake Ollama, loads every `my.ollama.residentModels` entry with `keep_alive: -1` (a cold embedder costs 10-160s here, more than the recall budget) |
 | `kg-recall-hook-probes-before-spending` | the kg recall hook probes the embedder first, reports failure, and never blocks the prompt |
+| `kg-read-hooks-stay-in-budget` | both kg read hooks, run against a fake backend that answers the probe and then stalls, give up within a few seconds; a hard failure or a second timeout trips the circuit breaker, after which they cost ~0s and ask the backend nothing; `resume`/`fork` only probe |
 | `ci-emacs-gate` | `build-home` has no job-level `if` (that is what made it skip on every PR), exactly one of its steps runs `verify.sh`, and nothing in `ci.yml` runs Emacs with `--batch` |
 | `emacs-report-framing` | nothing `verify.el` captures can write the report's framing: the real writer is run over text shaped like a `=== PASS` banner and exactly one column-0 banner may come out |
 | `lint-tools-pinned` | no lint step and no line of `verify.sh` resolves a tool through `nixpkgs#`, and `verify.sh` never uses `--impure` |
@@ -131,8 +133,9 @@ bug — work out what it was protecting before you touch the guard itself.
 | `claude-home-guard-wired` | the home-root write guard is referenced from `settings.json` under `PreToolUse`/`PostToolUse` with the right matchers |
 | `claude-home-guard-decides` | the built home-root guard decides its policy matrix correctly, not merely wired |
 | `windows-bridge-attribution` | the managed Windows `settings.json` fragment keeps the empty `attribution` block |
-| `windows-bridge-no-store-paths` | no `/nix/store` path reaches a Windows fragment (it is merged, never regenerated, so the path would dangle); name binaries via `~/.nix-profile/bin` |
-| `windows-bridge-profile-bins-exist` | every name crossed through `~/.nix-profile/bin` (kg hooks, MCP servers) is provided by some package in `home.packages` |
+| `windows-bridge-no-store-paths` | no `/nix/store` path reaches a Windows fragment (it is merged, never regenerated, so the path would dangle); name binaries via `windowsProfileBin` |
+| `windows-bridge-no-nix-profile` | no Windows fragment reaches a binary through `~/.nix-profile/bin`, which is missing for the length of every switch; crossings use `~/.local/state/home-manager/gcroots/current-home/home-path/bin` |
+| `windows-bridge-profile-bins-exist` | every name crossed through `home-path/bin` (kg hooks, MCP servers) is provided by some package in `home.packages` |
 | `windows-bridge-profile-bin-installed` | the crossed home-guard binary is installed in the profile by identity, not merely by name |
 | `windows-bridge-claude-kg-hooks` | the three claude-kg hooks are still generated for the Windows side |
 | `windows-bridge-home-guard-crosses` | the home-root write rule is actually wired for the Windows caller |
@@ -140,7 +143,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (23 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (29 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough
@@ -197,7 +200,11 @@ message.)
   their directories have no write bit, so `rm -rf` fails partway.
 - Never hardcode a `/nix/store/<hash>/` path into anything outside the flake —
   the hash changes on every rebuild. Use the stable wrappers in
-  `~/.nix-profile/bin/` (`kg-server`, `searxng-mcp`, `emacs-mcp-server`).
+  `~/.nix-profile/bin/` (`kg-server`, `searxng-mcp`, `emacs-mcp-server`) — or,
+  for anything another process fires unattended (a Windows-side hook or MCP
+  entry), `~/.local/state/home-manager/gcroots/current-home/home-path/bin/`:
+  `~/.nix-profile/bin` is empty of `home.packages` for the 8-46 s of every
+  switch, and a hook fired in that window exits 127.
 - `config.local.nix` merges over `config.nix` with `recursiveUpdate`: nested
   attrsets merge key-by-key, but **lists and scalars replace wholesale**.
 - Secrets are sops-nix (`secrets/secrets.yaml`, age key at

@@ -44,6 +44,9 @@
   # unreachable, up-but-missing-the-model, and a real error from recall itself.
   # Sets: ollama_url, embed_model, embed_state (ok|unreachable|model-missing),
   # embed_detail.
+  #
+  # Needs hookClock (below) first: the probe gets probeTimeout seconds or what
+  # is left of the hook's budget, whichever is smaller.
   embedProbe = ''
     ollama_url="''${OLLAMA_URL:-${cfg.ollamaUrl}}"
     ollama_url="''${ollama_url%/}"
@@ -51,11 +54,12 @@
     embed_state=ok
     embed_detail=""
     probe_out=""
+    probe_secs="$(cap_secs ${toString (cfg.probeTimeout * 1000)})"
     # --connect-timeout AND --max-time: a black-holed address never completes
     # the handshake, an overloaded one connects and then stalls. Both must be
     # bounded or the probe becomes the thing it was added to prevent.
-    if ! probe_out="$(curl -sS --connect-timeout ${toString cfg.probeTimeout} \
-      --max-time ${toString cfg.probeTimeout} "$ollama_url/api/tags" 2>&1)"; then
+    if ! probe_out="$(curl -sS --connect-timeout "$probe_secs" \
+      --max-time "$probe_secs" "$ollama_url/api/tags" 2>&1)"; then
       embed_state=unreachable
       embed_detail="$probe_out"
     elif ! printf '%s' "$probe_out" | jq -e . >/dev/null 2>&1; then
@@ -67,6 +71,124 @@
     fi
   '';
 
+  # One deadline per hook run, shared by every step in it.
+  #
+  # Why a deadline and not per-step timeouts. Until this was written each step
+  # had its own ceiling -- a 2s probe, then a 45s (prompt) or 30s (session
+  # start) recall, with an unbounded `kg stats' in between at session start --
+  # and the hook cost their SUM. Six weeks of Windows transcripts, measured
+  # 2026-11-30: 1,765 UserPromptSubmit runs, 350 of them "recall timed out
+  # after 45s", and over the last two weeks a p50 of 46s -- nearly every prompt
+  # blocked for 45s and injected nothing. SessionStart was cancelled outright
+  # at its 45s hook timeout on 10 of 34 runs, with `kg stats' measured once
+  # at 27.3s that day (a cold Python env). A per-step ceiling bounds each step; only a deadline
+  # bounds the hook, which is the number the user actually waits on.
+  #
+  # So each step is given what is LEFT of the budget (or less, for the probes)
+  # and the hook as a whole cannot outlive budget + timeout's 1s kill grace.
+  # Recall is the step that gets whatever remains, because it is the one
+  # worth waiting for; a recall that does not fit is reported, not waited out.
+  #
+  # cap_secs never returns 0, and that is load-bearing: for BOTH GNU timeout
+  # and curl --max-time a duration of 0 means "no limit at all", so a budget
+  # that ran out exactly would otherwise turn into an unbounded step. The 1ms
+  # floor makes an exhausted budget fail at once instead.
+  hookClock = budget: ''
+    now_ms() { date +%s%3N; }
+    hook_budget=${toString budget}
+    hook_deadline=$(( $(now_ms) + hook_budget * 1000 ))
+    # The smaller of $1 milliseconds and what is left of the budget, as the
+    # decimal seconds timeout and curl take. Floored at 1ms -- see above.
+    cap_secs() {
+      local ms left
+      ms="$1"
+      left=$(( hook_deadline - $(now_ms) ))
+      if [ "$left" -lt "$ms" ]; then ms="$left"; fi
+      if [ "$ms" -lt 1 ]; then ms=1; fi
+      printf '%d.%03d' $(( ms / 1000 )) $(( ms % 1000 ))
+    }
+  '';
+
+  # Circuit breaker shared by BOTH read-side hooks (and both callers -- the
+  # WSL and Windows sessions run the same binaries against the same backends,
+  # so they share the one stamp file too).
+  #
+  # The deadline above caps what one failure costs. Without this, a backend
+  # that is down still costs that much on EVERY prompt, and the failure has
+  # already been reported. So failures are recorded here as
+  # "<epoch> <strikes> <reason>", and once a stamp younger than
+  # breakerCooldown carries two strikes, both hooks skip the backends
+  # entirely: ~0s, and a one-line notice saying why and how to retry at once.
+  # The first run after the cooldown is a normal attempt; success removes the
+  # stamp, failure starts the clock again. That bounds a dead backend at one
+  # budget per cooldown instead of one budget per prompt.
+  #
+  # A HARD failure -- embedder unreachable or missing its model, Qdrant not
+  # answering, `kg recall' crashing -- is two strikes at once: nothing about
+  # the next prompt will be different. A TIMEOUT is one. Timeouts must count,
+  # because the 350 above were all "with the embedder answering", a backend up
+  # and too slow, which is exactly what the probe cannot catch. But one slow
+  # recall is not an outage: measured against the live backend on 2026-11-30,
+  # the same recall took 3.6s and then 6.4s a minute later. Tripping on a
+  # single timeout would turn that jitter into five minutes without recall, so
+  # a slow backend gets a second attempt and trips only if it misses again
+  # within the cooldown. A cold model load (9-22s typical after an Ollama
+  # restart, 164s seen) costs at most two budgets and one cooldown: the timed
+  # out requests still make Ollama load the model, and kg_server.py keeps it
+  # resident afterwards, so the retry after the cooldown finds it warm.
+  #
+  # Every write here is best-effort (`|| return 0'): a read-only or full cache
+  # directory must cost the breaker, never the hook.
+  breaker = ''
+    breaker_dir="''${XDG_CACHE_HOME:-''${HOME:-/tmp}/.cache}/claude-kg"
+    breaker_file="$breaker_dir/read-hook-breaker"
+    breaker_cooldown=${toString cfg.breakerCooldown}
+    breaker_strikes=0
+    breaker_open=0
+    breaker_left=0
+    breaker_reason=""
+    if [ -r "$breaker_file" ]; then
+      b_epoch=""
+      b_strikes=""
+      b_reason=""
+      { read -r b_epoch b_strikes b_reason || true; } < "$breaker_file"
+      case "$b_epoch:$b_strikes" in
+        *[!0-9:]* | :* | *:) ;;
+        *)
+          b_age=$(( $(date +%s) - b_epoch ))
+          if [ "$b_age" -ge 0 ] && [ "$b_age" -lt "$breaker_cooldown" ]; then
+            breaker_strikes="$b_strikes"
+            breaker_left=$(( breaker_cooldown - b_age ))
+            breaker_reason="''${b_reason:-unknown failure}"
+            if [ "$breaker_strikes" -ge 2 ]; then breaker_open=1; fi
+          fi
+          ;;
+      esac
+    fi
+    # breaker_strike N REASON: add N strikes (2 = hard failure, 1 = timeout).
+    breaker_strike() {
+      local tmp reason strikes
+      strikes=$(( breaker_strikes + $1 ))
+      reason="$(printf '%s' "$2" | tr '\n\t' '  ' | head -c 200)" || true
+      mkdir -p "$breaker_dir" 2>/dev/null || return 0
+      tmp="$(mktemp "$breaker_dir/.read-hook-breaker.XXXXXX" 2>/dev/null)" || return 0
+      if ! printf '%s %s %s\n' "$(date +%s)" "$strikes" "$reason" > "$tmp"; then
+        rm -f "$tmp"
+        return 0
+      fi
+      mv -f "$tmp" "$breaker_file" 2>/dev/null || rm -f "$tmp"
+    }
+    # What a failure costs from here on, for the failure's own message.
+    breaker_consequence() {
+      if [ $(( breaker_strikes + $1 )) -ge 2 ]; then
+        printf 'pausing recall for %ss' "$breaker_cooldown"
+      else
+        printf 'will retry next time'
+      fi
+    }
+    breaker_clear() { rm -f "$breaker_file" 2>/dev/null || true; }
+  '';
+
   # Read side of memory (the write side is the kg-capture SessionEnd hook below).
   # SessionStart: inject a graph summary + a recall seeded on the repo name, plus a
   # standing directive.
@@ -75,12 +197,22 @@
     runtimeInputs = [pkg pkgs.jq pkgs.coreutils pkgs.git pkgs.curl];
     text = ''
       # Claude Code names the trigger in .source: startup, resume, clear, compact
-      # or fork. Only compact is worth skipping - it fires repeatedly inside one
-      # long session, and re-running the whole kg round trip (6.8s natively,
-      # 16.2s from Windows through wsl.exe) to re-inject text that is already in
-      # context buys nothing. Every other value, including an unrecognised or
-      # absent one, still gets the primer: staying silent when memory was wanted
-      # is a worse failure than paying for it twice.
+      # or fork. compact is skipped outright - it fires repeatedly inside one
+      # long session, and re-running the whole kg round trip to re-inject text
+      # that is already in context buys nothing.
+      #
+      # resume and fork get the primer and the embedder probe, and nothing
+      # else. Both reopen a transcript that already carries the stats line and
+      # the repo digest this hook injected when that session started, so the
+      # Qdrant counts and the recall would re-buy text that is in context - and
+      # they were the costly half: on the Windows side 3 of 5 resumes and the
+      # one fork were cancelled at the old 45s hook timeout, losing the primer
+      # too. The probe stays because it is cheap and bounded and is what tells
+      # this session that the embedder has gone away since.
+      #
+      # Every other value, including an unrecognised or absent one, gets the
+      # full primer: staying silent when memory was wanted is a worse failure
+      # than paying for it twice.
       #
       # This hook historically read no stdin at all, so the read is guarded -
       # run by hand on a terminal it must print the primer, not block on an
@@ -91,7 +223,8 @@
       fi
       if [ "$hook_source" = "compact" ]; then exit 0; fi
 
-      ${embedProbe}
+      ${hookClock cfg.sessionStartBudget}
+      ${breaker}
 
       printf '## Knowledge graph (claude-kg) is ACTIVE for this session\n'
       printf 'Before non-trivial work, call kg_recall on the task topic; when you learn a durable, reusable fact, persist it with kg_upsert_entity / kg_add_observations and link with kg_relate. Do not re-derive what the graph already knows.\n\n'
@@ -102,27 +235,79 @@
       # stdout, phrased as an instruction to surface it -- that is the channel
       # that actually reaches the user for this event. The per-prompt hook,
       # which has no primer to protect, uses stderr + a non-zero exit instead.
+
+      # A recent failure already measured the backends; do not pay to measure
+      # them again. See `breaker' for the cooldown and why it exists.
+      if [ "$breaker_open" -eq 1 ]; then
+        printf 'DEGRADED: knowledge-graph reads are paused for another %ss after a failure: %s.\n' \
+          "$breaker_left" "$breaker_reason"
+        printf 'No repo digest this session. TELL THE USER this, in your first reply; once the backend is fixed, running: rm %s re-enables the hooks at once.\n' \
+          "$breaker_file"
+        exit 0
+      fi
+
+      ${embedProbe}
+
       case "$embed_state" in
         unreachable)
           printf 'DEGRADED: the knowledge-graph embedder is NOT REACHABLE at %s (%s).\n' \
             "$ollama_url" "''${embed_detail:-no response}"
           printf 'Semantic recall and kg_recall/kg_search are unavailable this session; only exact lookups will work.\n'
           printf 'TELL THE USER this, in your first reply, and that the fix is: systemctl --user start ollama\n\n'
+          breaker_strike 2 "embedder unreachable at $ollama_url"
           ;;
         model-missing)
           printf 'DEGRADED: the embedder at %s is running but has no "%s" model, so nothing can be embedded.\n' \
             "$ollama_url" "$embed_model"
           printf 'TELL THE USER this, in your first reply, and that the fix is: ollama pull %s\n\n' "$embed_model"
+          breaker_strike 2 "embedder has no $embed_model model"
           ;;
       esac
 
-      if stats="$(kg stats 2>/dev/null)"; then
-        ents="$(printf '%s' "$stats" | jq -r '.entities // "?"')"
-        rels="$(printf '%s' "$stats" | jq -r '.relations // "?"')"
+      case "$hook_source" in
+        resume | fork) exit 0 ;;
+      esac
+
+      # The graph's size, asked of Qdrant directly rather than through
+      # `kg stats'. The numbers are the same two point counts kg_stats() makes;
+      # what `kg stats' adds is a Python interpreter importing httpx and the MCP
+      # SDK, plus a collection-existence round trip, before the first count is
+      # even sent. Measured 2026-11-30: `kg stats' 3.5-5.4s, and 27.3s once
+      # from a cold Python env (the kg-recall-latency work brings it to
+      # ~0.7s warm), against 0.02-1.1s for each count here. It is
+      # also the Qdrant liveness check, so it gets the probe's bound.
+      #
+      # The collection names are kg_server.py's ENTITIES and RELATIONS
+      # constants. If those are ever renamed, this degrades to "graph not yet
+      # initialised" rather than failing -- the recall below still runs.
+      qdrant_url="''${QDRANT_URL:-${cfg.qdrantUrl}}"
+      qdrant_url="''${qdrant_url%/}"
+      # Runs in a command substitution, i.e. a subshell, so it reports by
+      # exit status rather than by setting a variable: 1 = no answer,
+      # 2 = answered without a count.
+      qdrant_count() {
+        local out secs
+        secs="$(cap_secs ${toString (cfg.probeTimeout * 1000)})"
+        out="$(curl -sS --connect-timeout "$secs" --max-time "$secs" \
+          -X POST -H 'Content-Type: application/json' -d '{"exact":true}' \
+          "$qdrant_url/collections/$1/points/count" 2>/dev/null)" || return 1
+        printf '%s' "$out" | jq -er '.result.count' 2>/dev/null || return 2
+      }
+      qdrant_rc=0
+      ents="$(qdrant_count entities)" || qdrant_rc=$?
+      if [ "$qdrant_rc" -eq 0 ]; then
+        rels="$(qdrant_count relations)" || qdrant_rc=$?
+      fi
+      if [ "$qdrant_rc" -eq 0 ]; then
         printf 'Graph: %s entities, %s relations.\n' "$ents" "$rels"
+      elif [ "$qdrant_rc" -eq 2 ]; then
+        # Reached, but no counts: a fresh install whose collections the first
+        # kg call has not created yet. Not an outage, so no breaker.
+        printf 'Graph: not yet initialised at %s.\n' "$qdrant_url"
       else
-        printf 'DEGRADED: Qdrant is not reachable, so the graph itself is offline.\n'
+        printf 'DEGRADED: Qdrant is not reachable at %s, so the graph itself is offline.\n' "$qdrant_url"
         printf 'TELL THE USER this, in your first reply, and that the fix is: systemctl --user start qdrant\n'
+        breaker_strike 2 "qdrant unreachable at $qdrant_url"
         exit 0
       fi
 
@@ -142,22 +327,33 @@
         # would report jq's success and discard kg's failure. That defect is
         # exactly what made this hook unable to tell a dead backend from an
         # empty graph.
+        #
+        # The recall gets whatever is left of the budget. `-k 1': a recall
+        # that ignores SIGTERM is SIGKILLed a second later (exit 137), so the
+        # hook cannot outlive its budget by more than that.
         recall_rc=0
-        recall_raw="$(timeout ${toString cfg.recallTimeoutSessionStart} \
-          kg recall "$proj" 5 1 2>/tmp/kg-session-start-err.$$)" || recall_rc=$?
+        recall_secs="$(cap_secs $(( hook_budget * 1000 )))"
+        recall_err="''${TMPDIR:-/tmp}/kg-session-start-err.$$"
+        recall_raw="$(timeout -k 1 "$recall_secs" \
+          kg recall "$proj" 5 1 2>"$recall_err")" || recall_rc=$?
         if [ "$recall_rc" -ne 0 ]; then
-          if [ "$recall_rc" -eq 124 ]; then
-            printf 'DEGRADED: recall timed out after %ss even though the embedder answered.\n' \
-              '${toString cfg.recallTimeoutSessionStart}'
+          if [ "$recall_rc" -eq 124 ] || [ "$recall_rc" -eq 137 ]; then
+            breaker_note="$(breaker_consequence 1)"
+            printf 'DEGRADED: recall did not finish inside the %ss session-start budget, even though the embedder answered.\n' \
+              "$hook_budget"
+            breaker_strike 1 "recall exceeded the ''${hook_budget}s budget with the embedder answering"
           else
+            breaker_note="$(breaker_consequence 2)"
             printf 'DEGRADED: recall failed (kg recall exited %s): %s\n' \
-              "$recall_rc" "$(head -c 300 /tmp/kg-session-start-err.$$ | tr '\n' ' ')"
+              "$recall_rc" "$(head -c 300 "$recall_err" | tr '\n' ' ')"
+            breaker_strike 2 "kg recall exited $recall_rc"
           fi
-          printf 'TELL THE USER the graph read path is broken.\n'
-          rm -f /tmp/kg-session-start-err.$$
+          printf 'TELL THE USER the graph read path is broken (the hooks are %s).\n' "$breaker_note"
+          rm -f "$recall_err"
           exit 0
         fi
-        rm -f /tmp/kg-session-start-err.$$
+        rm -f "$recall_err"
+        breaker_clear
         digest="$(printf '%s' "$recall_raw" \
           | jq -r '[.seeds[]? | "- " + .name + " (" + (.type // "?") + "): " + ((.observations[0].text // "") | .[0:160])] | .[0:5] | join("\n")' 2>/dev/null || true)"
         if [ -n "$digest" ]; then
@@ -182,7 +378,8 @@
       esac
       if [ "''${#prompt}" -lt 12 ]; then exit 0; fi
 
-      ${embedProbe}
+      ${hookClock cfg.promptBudget}
+      ${breaker}
 
       # Exit 1, NOT 2. For UserPromptSubmit, Claude Code treats exit 2 as
       # "block this prompt" -- a dead embedder must never stop the user from
@@ -190,37 +387,60 @@
       # is surfaced to the user, which is precisely the wanted behaviour: the
       # turn proceeds without recall, and the user is told why instead of
       # silently losing a minute per prompt.
+      #
+      # That holds for the breaker too. Skipping the backends while it is open
+      # costs nothing, but saying nothing would make "paused after a failure"
+      # look exactly like "the graph had nothing relevant", which is the
+      # silence this hook was rewritten to end. One line, every turn, until
+      # the cooldown lapses or the stamp is removed.
+      if [ "$breaker_open" -eq 1 ]; then
+        printf 'claude-kg: recall paused for %ss more after: %s - no recall this turn. Retry now: rm %s\n' \
+          "$breaker_left" "$breaker_reason" "$breaker_file" >&2
+        exit 1
+      fi
+
+      ${embedProbe}
+
       case "$embed_state" in
         unreachable)
-          printf 'claude-kg: embedder UNREACHABLE at %s (probed for %ss) - no knowledge-graph recall this turn. Fix: systemctl --user start ollama. [%s]\n' \
-            "$ollama_url" '${toString cfg.probeTimeout}' "''${embed_detail:-no response}" >&2
+          printf 'claude-kg: embedder UNREACHABLE at %s (probed for %ss) - no knowledge-graph recall for %ss. Fix: systemctl --user start ollama. [%s]\n' \
+            "$ollama_url" "$probe_secs" "$breaker_cooldown" "''${embed_detail:-no response}" >&2
+          breaker_strike 2 "embedder unreachable at $ollama_url"
           exit 1
           ;;
         model-missing)
-          printf 'claude-kg: embedder at %s is up but has no "%s" model - no recall this turn. Fix: ollama pull %s\n' \
-            "$ollama_url" "$embed_model" "$embed_model" >&2
+          printf 'claude-kg: embedder at %s is up but has no "%s" model - no recall for %ss. Fix: ollama pull %s\n' \
+            "$ollama_url" "$embed_model" "$breaker_cooldown" "$embed_model" >&2
+          breaker_strike 2 "embedder has no $embed_model model"
           exit 1
           ;;
       esac
 
       # Bounded, and the exit code is read from the command itself rather than
       # from the tail of a pipeline. `timeout` caps the case the probe cannot
-      # catch: an embedder that accepts the connection and then stalls.
+      # catch: an embedder that accepts the connection and then stalls. It is
+      # given whatever the probe left of the budget, and `-k 1' SIGKILLs a
+      # recall that ignores SIGTERM (exit 137) a second later.
       recall_rc=0
-      recall_raw="$(timeout ${toString cfg.recallTimeoutPrompt} \
-        kg recall "$prompt" 5 1 2>/tmp/kg-prompt-recall-err.$$)" || recall_rc=$?
+      recall_secs="$(cap_secs $(( hook_budget * 1000 )))"
+      recall_err="''${TMPDIR:-/tmp}/kg-prompt-recall-err.$$"
+      recall_raw="$(timeout -k 1 "$recall_secs" \
+        kg recall "$prompt" 5 1 2>"$recall_err")" || recall_rc=$?
       if [ "$recall_rc" -ne 0 ]; then
-        if [ "$recall_rc" -eq 124 ]; then
-          printf 'claude-kg: recall timed out after %ss with the embedder answering - no recall this turn.\n' \
-            '${toString cfg.recallTimeoutPrompt}' >&2
+        if [ "$recall_rc" -eq 124 ] || [ "$recall_rc" -eq 137 ]; then
+          printf 'claude-kg: recall did not finish inside the %ss budget, with the embedder answering - no recall this turn, %s.\n' \
+            "$hook_budget" "$(breaker_consequence 1)" >&2
+          breaker_strike 1 "recall exceeded the ''${hook_budget}s budget with the embedder answering"
         else
-          printf 'claude-kg: recall FAILED (kg recall exited %s) - no recall this turn: %s\n' \
-            "$recall_rc" "$(head -c 300 /tmp/kg-prompt-recall-err.$$ | tr '\n' ' ')" >&2
+          printf 'claude-kg: recall FAILED (kg recall exited %s) - no recall for %ss: %s\n' \
+            "$recall_rc" "$breaker_cooldown" "$(head -c 300 "$recall_err" | tr '\n' ' ')" >&2
+          breaker_strike 2 "kg recall exited $recall_rc"
         fi
-        rm -f /tmp/kg-prompt-recall-err.$$
+        rm -f "$recall_err"
         exit 1
       fi
-      rm -f /tmp/kg-prompt-recall-err.$$
+      rm -f "$recall_err"
+      breaker_clear
 
       digest="$(printf '%s' "$recall_raw" \
         | jq -r '[.seeds[]? | "- " + .name + ": " + ((.observations[0].text // "") | .[0:200])] | .[0:4] | join("\n")' 2>/dev/null || true)"
@@ -289,6 +509,15 @@ in {
       default = kgPromptRecallHook;
       description = "The built kg-prompt-recall-hook, exposed for the flake checks.";
     };
+    # Same, for the session-start hook: checks/ollama.nix runs BOTH read-side
+    # hooks against a stalling backend to prove they stay inside a budget.
+    sessionStartHookPackage = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      readOnly = true;
+      default = kgSessionStartHook;
+      description = "The built kg-session-start-hook, exposed for the flake checks.";
+    };
     # Pinned by digest, not `:latest`. With a floating tag the version that
     # runs is whatever the daemon last pulled, so two machines (or one machine
     # before and after a `docker pull`) silently serve the graph from different
@@ -307,15 +536,21 @@ in {
       description = "Path to the docker CLI (talks to the system daemon).";
     };
 
-    # These four exist so the read-side hooks agree with kg_server.py about
-    # where the embedder is and what it is called, without either side having
-    # to hardcode it twice. Both hooks still honour the OLLAMA_URL / EMBED_MODEL
-    # environment variables over these defaults -- that override is how the
-    # failure modes above were measured, and how they can be re-measured.
+    # These exist so the read-side hooks agree with kg_server.py about where
+    # the backends are and what the embedder is called, without either side
+    # having to hardcode it twice. The hooks still honour the OLLAMA_URL /
+    # EMBED_MODEL / QDRANT_URL environment variables over these defaults --
+    # that override is how the failure modes above were measured, how they can
+    # be re-measured, and how checks/ollama.nix points the hooks at a fake.
     ollamaUrl = lib.mkOption {
       type = lib.types.str;
       default = "http://localhost:11434";
       description = "Default embedder endpoint the read-side hooks probe. Overridden by $OLLAMA_URL.";
+    };
+    qdrantUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "http://localhost:6333";
+      description = "Default Qdrant endpoint the session-start hook counts points at. Overridden by $QDRANT_URL.";
     };
     embedModel = lib.mkOption {
       type = lib.types.str;
@@ -326,37 +561,72 @@ in {
       type = lib.types.ints.positive;
       default = 2;
       description = ''
-        Seconds the read-side hooks will spend deciding whether the embedder is
-        alive, before doing anything expensive. Deliberately far below the hook
-        budgets: the whole point is that an absent backend costs ~2s and says
-        so, rather than 123s and silence.
+        Most seconds the read-side hooks spend on any one liveness question --
+        is the embedder up, does Qdrant answer a count -- before doing anything
+        expensive. Capped further by what is left of the hook's budget.
+        Deliberately far below the budgets: the whole point is that an absent
+        backend costs ~2s and says so, rather than 123s and silence.
       '';
     };
-    recallTimeoutPrompt = lib.mkOption {
+
+    # The numbers the user actually waits on. Each is a DEADLINE for the whole
+    # hook run inside WSL -- probe, counts and recall together -- not a ceiling
+    # on one step; see hookClock for why that distinction is the fix. The
+    # Claude Code hook timeouts below are derived from these, so they cannot
+    # be set inconsistently.
+    #
+    # Sized against the measured recall: `kg recall' took 4.2-4.5s natively on
+    # 2026-11-30 (6.9s the same day under load), and the wsl.exe crossing adds
+    # 0.5-0.8s on top for the Windows caller. So a healthy recall fits; a slow
+    # one is cut off and reported instead of waited out. With the embedder
+    # pinned resident (fix/kg-recall-latency) warm recall is ~1.1-1.8s
+    # natively, and a dead backend makes `kg recall' itself fail in ~5.5s --
+    # usually inside this budget, so it is reported as the hard failure it is
+    # (and trips the breaker at once) rather than as a timeout.
+    promptBudget = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 45;
+      default = 6;
       description = ''
-        Hard ceiling on a single UserPromptSubmit recall, in seconds. Must stay
-        BELOW the 60s hook timeout: whichever fires first wins, and this one
-        produces a message the user can read while Claude Code's produces a
-        silent kill.
+        Seconds one UserPromptSubmit hook run may spend in total before giving
+        up on recall and letting the turn proceed without it. Runs on EVERY
+        prompt, so this is the worst-case latency a broken backend adds to each
+        turn (plus up to 1s of kill grace and the wsl.exe crossing), and it
+        stays "a few seconds" on purpose. The previous design spent up to 2s +
+        45s here, and in practice did so on nearly every prompt.
       '';
     };
-    recallTimeoutSessionStart = lib.mkOption {
+    sessionStartBudget = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 30;
+      default = 8;
       description = ''
-        Hard ceiling on the SessionStart recall, in seconds. Below the 45s hook
-        timeout for the same reason as recallTimeoutPrompt, and lower than it
-        because this hook has already spent budget on `kg stats`.
+        Seconds one SessionStart hook run may spend in total on probe, point
+        counts and the repo recall. Somewhat above promptBudget because it runs
+        once per session and does one more round trip; resume and fork use
+        only the probe, so in practice they finish in well under a second.
+      '';
+    };
+    breakerCooldown = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 300;
+      description = ''
+        Seconds both read-side hooks skip the backends once the circuit
+        breaker trips, printing a one-line notice instead. A hard failure
+        (embedder unreachable or missing its model, Qdrant down, recall
+        crashing) trips it at once; a recall timeout trips it only if a second
+        one follows within this window. Bounds a dead backend at one budget per
+        cooldown rather than one per prompt. Removing the stamp file the notice
+        names ends it early.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
     # kg, kg-server, kg-capture, kg-seed, kg-reembed, kg-snapshot come from pkg.
-    # The three hook wrappers are installed into the profile as well, so they have
-    # stable ~/.nix-profile/bin/ names: settings.json on this host is regenerated
+    # The three hook wrappers are installed into home.packages as well, so they
+    # have stable names in the home-path bin directory the Windows side crosses
+    # into (~/.local/state/home-manager/gcroots/current-home/home-path/bin, not
+    # ~/.nix-profile/bin, which is empty for seconds during every switch; see
+    # windowsBinDir in modules/claude-code.nix): settings.json on this host is regenerated
     # on every switch and can safely reference /nix/store paths, but the Windows
     # one is merged rather than rewritten — a bare store path there would dangle
     # at the next rebuild. That is what the windowsProfileBin field on each
@@ -397,34 +667,40 @@ in {
 
       # Read side: prime each session with a recall, and recall per prompt.
       #
-      # Both timeouts are budgeted for the slow path rather than the measured
-      # one. The session-start hook takes 6.8s natively but 16.2s when Claude
-      # Code runs on Windows and reaches it through wsl.exe, so the old 15s
-      # default was truncating every Windows session outright. On top of that
-      # crossing, either hook may cold-start Ollama's embed model and wait on
-      # Qdrant, which costs tens of seconds more on the first call after a boot.
+      # These Claude Code timeouts are now BACKSTOPS, never the mechanism. The
+      # hooks enforce their own budgets (promptBudget, sessionStartBudget), so
+      # a slow backend ends in a message from the hook; Claude Code's timeout
+      # only fires if something outside that deadline hangs, and when it does
+      # the kill is silent and -- for SessionStart -- throws the primer away.
+      # So each is derived as budget + 1s kill grace + room for the crossing,
+      # and the order "hook deadline first, Claude Code second" holds by
+      # construction rather than by two numbers somebody keeps in step.
       #
-      # These ceilings are now only ever reached by a genuinely SLOW backend.
-      # An absent one is caught by the probe in ~probeTimeout seconds and
-      # reported; a stalled one is caught by the inner `timeout`, which is set
-      # below each of these numbers so the failure is a message rather than a
-      # kill.
+      # The crossing room differs. A prompt arrives in a session whose distro
+      # is already up: wsl.exe costs 0.5-0.8s (measured). SessionStart is
+      # often the FIRST wsl.exe call after Windows boots, and starting the
+      # distro is a cost paid before this hook's clock even starts, so it gets
+      # more room -- a cancelled SessionStart loses the primer entirely.
+      #
+      # Keeping these SMALL is itself part of the fix, for the one failure no
+      # in-script budget can touch: wsl.exe hanging before this script runs at
+      # all (seen on 88 PreToolUse runs, Oct 26-Nov 12, at 45-94s each). Only
+      # Claude Code's timeout bounds that, so at the old 60s/45s a hung
+      # crossing cost a minute per prompt; at these values it costs 10s/20s.
       sessionStartCommands = [
         {
           command = "${kgSessionStartHook}/bin/kg-session-start-hook";
           # No shim needed: the read-side hooks touch no caller-supplied path,
           # so the Windows caller runs the same program under the same name.
           windowsProfileBin = "kg-session-start-hook";
-          timeout = 45;
+          timeout = cfg.sessionStartBudget + 12;
         }
       ];
-      # Higher than session-start: this one runs on every turn, so it is the
-      # most likely of the three to be the call that pays the cold start.
       userPromptSubmitCommands = [
         {
           command = "${kgPromptRecallHook}/bin/kg-prompt-recall-hook";
           windowsProfileBin = "kg-prompt-recall-hook";
-          timeout = 60;
+          timeout = cfg.promptBudget + 4;
         }
       ];
       claudeMdSections = [(builtins.readFile ./claude-md-section.md)];
