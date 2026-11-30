@@ -87,6 +87,105 @@ in {
       touch $out
     '';
 
+  # The unit pins Ollama to ONE GPU library that the bundle really ships, and
+  # warms that library up before `ollama serve` probes it.
+  #
+  # What this replaced: unpinned autodetection. Every start probed cuda_v13,
+  # vulkan and cuda_v12 in turn, each under a ~30s watchdog, and answered
+  # nothing until all of it finished (28-46s, measured with a second server on
+  # its own port). The first CUDA process after boot is the slow one, so at
+  # boot the probes routinely lost to that watchdog: of 12 starts in the
+  # 2026-10/11 journal, 10 lost a CUDA probe and 4 lost both and served on the
+  # CPU, once for 11 days. See my.ollama.gpuLibrary.
+  #
+  # Three ways to get this wrong, each of which this rejects:
+  #   - a pin naming a directory the bundle does not ship (a bundle bump that
+  #     renames cuda_v13): Ollama is then left with nothing but the CPU.
+  #   - a pin without the warm-up: ONE probe, and it is the slow first one,
+  #     which is worse at boot than probing two libraries.
+  #   - a warm-up that loads a different library than the pin, that can fail
+  #     the unit, or that systemd's default 90s start timeout can kill.
+  #
+  # The warm-up is RUN here, not grepped: the dynamic loader's own trace
+  # (LD_DEBUG=files) must show the pinned libggml-cuda.so being opened. The
+  # sandbox has no GPU, so this also exercises the no-device path, which must
+  # still exit 0.
+  #
+  # MUTATION MATRIX, 2026-11-30. Each mutant replaced one anchor in a pristine
+  # modules/ollama/default.nix, the guard(s) named were built alone and their
+  # exit codes read, and the file was restored and its sha256 compared. Every
+  # failure below is a GUARD: line, not a build error:
+  #
+  #   MUTANT                                         CAUGHT BY (exit)
+  #   none (control)                                 nothing: both PASS (0)
+  #   gpuLibrary default -> null                     this guard (1); the CPU case
+  #                                                  of ollama-models-... (1)
+  #   ExecStartPre warm-up removed                   this guard: no warm-up (1)
+  #   warm-up warms cuda_v12, pin stays cuda_v13     this guard: never opened (1)
+  #   warm-up exits 1 when it finds no GPU           this guard: exited 1 (1)
+  #   TimeoutStartSec removed                        this guard: '' <= 90 (1)
+  #   pin cuda_v14 (not in the bundle)               this guard: no such lib (1)
+  #   warm-up without GGML_BACKEND_PATH              this guard: never opened (1)
+  #   CPU test never fires (-eq 0 -> -lt 0)          ollama-models-...: exits 0 (1)
+  #   CPU branch reports but leaves rc 0             ollama-models-...: exits 0 (1)
+  #   CPU branch fails without saying why            ollama-models-...: no reason (1)
+  #   bare name not normalised to :latest            ollama-models-...: healthy
+  #                                                  server reported as failed (1)
+  #
+  # The CPU check was also run for real, from a copy of the built script aimed
+  # at a second `ollama serve` on its own port: GPU-loaded embedder exit 0;
+  # the same server started without the driver path (CPU) exit 1, "running on
+  # the CPU (size_vram 0)".
+  ollama-unit-pins-gpu-library =
+    pkgs.runCommand "ollama-unit-pins-gpu-library" {
+      inherit unitEnv;
+      passAsFile = ["unitEnv"];
+      execStart = ollamaUnit.Service.ExecStart;
+      warmup = ollamaUnit.Service.ExecStartPre or "";
+      startTimeout = toString (ollamaUnit.Service.TimeoutStartSec or "");
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      gpu_lib=$(sed -n 's/^OLLAMA_LLM_LIBRARY=//p' "$unitEnvPath")
+      if [ -z "$gpu_lib" ]; then
+        fail 'the ollama unit does not pin OLLAMA_LLM_LIBRARY.' \
+          'Unpinned, every start probes three libraries (28-46s), and at boot' \
+          'both CUDA probes lost to the watchdog at 4 of 12 starts: CPU-only.'
+      fi
+      server_bin=''${execStart%% *}
+      lib_dir=$(dirname "$(dirname "$server_bin")")/lib/ollama
+      if [ ! -f "$lib_dir/$gpu_lib/libggml-cuda.so" ]; then
+        fail "OLLAMA_LLM_LIBRARY=$gpu_lib, but the bundle has no $gpu_lib/libggml-cuda.so." \
+          "It ships: $(cd "$lib_dir" && ls -d */ | tr '\n' ' ')" \
+          'A pin the bundle does not ship leaves Ollama only the CPU runners.'
+      fi
+
+      if [ -z "$warmup" ]; then
+        fail 'the ollama unit pins a GPU library but has no ExecStartPre warm-up.' \
+          'With one library there is one probe, and the first CUDA process after' \
+          'boot is the one that loses to the ~30s watchdog.'
+      fi
+      if ! [ "$startTimeout" -gt 90 ] 2>/dev/null; then
+        fail "TimeoutStartSec is '$startTimeout'; it must exceed systemd's 90s default," \
+          'which covers ExecStartPre: a slow boot-time warm-up would get the unit killed.'
+      fi
+
+      export HOME="$TMPDIR"
+      rc=0
+      LD_DEBUG=files LD_DEBUG_OUTPUT="$TMPDIR/ld" timeout 300 "''${warmup#-}" >warm.log 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        fail "the warm-up exited $rc with no GPU present; it must always exit 0." \
+          'A warm-up that fails takes the server down with it.' "$(cat warm.log)"
+      fi
+      if ! cat "$TMPDIR"/ld.* 2>/dev/null | grep -qF "file=$lib_dir/$gpu_lib/libggml-cuda.so "; then
+        fail "the warm-up never opened $lib_dir/$gpu_lib/libggml-cuda.so." \
+          'Warming a different library than the pinned one warms nothing Ollama uses.' \
+          "Libraries it opened: $(cat "$TMPDIR"/ld.* 2>/dev/null | grep -oE 'file=[^ ]*libggml-[a-z]+\.so' | sort -u | tr '\n' ' ')"
+      fi
+      echo "ollama pinned to $gpu_lib, warmed by $(basename "''${warmup#-}") (start timeout ''${startTimeout}s)"
+      touch $out
+    '';
+
   # The recall hook must decide whether the embedder is alive BEFORE it spends
   # anything, and must say so when it is not.
   #
@@ -469,6 +568,7 @@ in {
       cat > fake.py <<'PY'
       import http.server, json, sys
       log = open(sys.argv[1], "a")
+      loaded = []
       class H(http.server.BaseHTTPRequestHandler):
           def _send(self, code, body=b""):
               self.send_response(code)
@@ -480,7 +580,12 @@ in {
           def do_HEAD(self):
               self._send(200)
           def do_GET(self):
-              self._send(200, b'{"version":"0.0.0"}')
+              if self.path == "/api/ps":
+                  vram = int(open(sys.argv[2]).read())
+                  ms = [{"name": m if ":" in m else m + ":latest", "size_vram": vram} for m in loaded]
+                  self._send(200, json.dumps({"models": ms}).encode())
+              else:
+                  self._send(200, b'{"version":"0.0.0"}')
           def do_POST(self):
               raw = self.rfile.read(int(self.headers.get("content-length") or 0))
               log.write(json.dumps({"path": self.path, "body": raw.decode()}) + "\n")
@@ -488,6 +593,7 @@ in {
               if self.path == "/api/pull":
                   self._send(200, b'{"status":"success"}\n')
               elif self.path == "/api/embed":
+                  loaded.append(json.loads(raw)["model"])
                   self._send(200, b'{"embeddings":[[0.1]]}')
               else:
                   self._send(404, b"{}")
@@ -497,7 +603,8 @@ in {
       PY
       # Closed descriptors: a background job holding the builder's stdout
       # would keep the build open after this script exits.
-      python3 fake.py requests.log </dev/null >server.log 2>&1 &
+      echo 323150151 > vram
+      python3 fake.py requests.log vram </dev/null >server.log 2>&1 &
       server=$!
       trap 'kill $server 2>/dev/null || true' EXIT
       up=0
@@ -533,6 +640,20 @@ in {
           sys.exit(1)
       print("ollama-models pins", want)
       PY
+
+      # The same load, but the server put the models on the CPU -- what a
+      # failed GPU discovery looks like from outside (4 of 12 starts in the
+      # 2026-10/11 journal, once for 11 days unnoticed). It must not pass.
+      echo 0 > vram
+      rc=0
+      OLLAMA_HOST=127.0.0.1:11434 timeout 120 "$script" >cpu.log 2>&1 || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        fail 'ollama-pull-models exits 0 when the resident models run on the CPU (size_vram 0).' \
+          'A failed GPU discovery must fail this unit, or it goes unnoticed for days.'
+      fi
+      if ! grep -q 'on the CPU' cpu.log; then
+        fail "ollama-pull-models failed (exit $rc) on CPU-resident models without saying why:" "$(cat cpu.log)"
+      fi
       touch $out
     '';
 }

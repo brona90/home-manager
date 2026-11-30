@@ -17,6 +17,47 @@
 }: let
   cfg = config.my.ollama;
 
+  # Pin + warm up only where there is a GPU to find. A host with no driver
+  # library path gets Ollama's own autodetection (which ends in the CPU
+  # runners) and none of the machinery below.
+  gpu = cfg.driverLibraryPath != "" && cfg.gpuLibrary != null;
+
+  # How long the warm-up may take before it is abandoned. The boot-time probes
+  # that failed in the journal were cut off by Ollama's own ~30s watchdog, so
+  # their true length is unknown; 120s is a ceiling, not an estimate. Measured
+  # here: ~3.7s warm, 11s on the first run of a freshly built (never read)
+  # bundle.
+  warmupTimeout = 120;
+
+  # Initialise CUDA once, through the bundle's own llama-server and the very
+  # library Ollama is pinned to, BEFORE `ollama serve` starts probing -- see
+  # the ExecStartPre below for why. Never fails the unit: a warm-up that finds
+  # nothing still lets the server start (and fall back to the CPU, which the
+  # ollama-models check below then reports).
+  gpuWarmup = pkgs.writeShellApplication {
+    name = "ollama-gpu-warmup";
+    runtimeInputs = [pkgs.coreutils pkgs.gnugrep];
+    text = ''
+      lib_dir=${cfg.package}/lib/ollama
+      gpu_dir="$lib_dir/${toString cfg.gpuLibrary}"
+      start=$(date +%s)
+      rc=0
+      # The same environment Ollama gives its discovery subprocess (read from
+      # its OLLAMA_DEBUG log): base libs, the one GPU library, the host driver.
+      out="$(env LD_LIBRARY_PATH="$lib_dir:$gpu_dir:${cfg.driverLibraryPath}" \
+        GGML_BACKEND_PATH="$gpu_dir/libggml-cuda.so" \
+        timeout ${toString warmupTimeout} "$lib_dir/llama-server" --list-devices 2>&1)" || rc=$?
+      secs=$(($(date +%s) - start))
+      if [ "$rc" -eq 0 ] && grep -q 'CUDA0' <<<"$out"; then
+        echo "ollama-gpu-warmup: ${toString cfg.gpuLibrary} initialised the GPU in ''${secs}s"
+      else
+        echo "ollama-gpu-warmup: no CUDA device from ${toString cfg.gpuLibrary} after ''${secs}s (exit $rc); Ollama will probe anyway and may fall back to the CPU. Last lines:" >&2
+        printf '%s\n' "$out" | tail -n 5 >&2
+      fi
+      exit 0
+    '';
+  };
+
   pullModels = pkgs.writeShellApplication {
     name = "ollama-pull-models";
     runtimeInputs = [cfg.package pkgs.curl pkgs.coreutils pkgs.jq];
@@ -68,6 +109,30 @@
           rc=1
         fi
       done
+      ${lib.optionalString gpu ''
+
+        # ...and say so, loudly, when they landed on the CPU. That is what a
+        # failed GPU discovery looks like from outside: the server starts,
+        # answers, loads every model, and runs them ~280x slower. In the
+        # 2026-10/11 journal it happened at 4 of 12 server starts, and once
+        # lasted 11 days (2026-11-01 to 11-12) before anything noticed.
+        # size_vram 0 in /api/ps is the only external sign, so check it here,
+        # where a failure lands in `systemctl --user --failed`.
+        ps="$(curl -sf --connect-timeout 5 --max-time 10 "$url/api/ps")" || ps='{}'
+        for model in "''${resident[@]}"; do
+          # /api/ps reports tagged names; a bare name means :latest.
+          tagged="$model"
+          case "$model" in *:*) ;; *) tagged="$model:latest" ;; esac
+          vram="$(jq -r --arg m "$tagged" '[.models[]? | select(.name == $m) | .size_vram] | first // "absent"' <<<"$ps")"
+          if [ "$vram" = "absent" ]; then
+            echo "ollama-pull-models: $model is not loaded after the warm-up request." >&2
+            rc=1
+          elif [ "$vram" -eq 0 ]; then
+            echo "ollama-pull-models: $model is running on the CPU (size_vram 0): Ollama's GPU discovery failed when the server started. Fix: systemctl --user restart ollama" >&2
+            rc=1
+          fi
+        done
+      ''}
       exit "$rc"
     '';
   };
@@ -135,6 +200,35 @@ in {
       '';
     };
 
+    gpuLibrary = lib.mkOption {
+      type = lib.types.nullOr (lib.types.enum ["cuda_v12" "cuda_v13"]);
+      default = "cuda_v13";
+      description = ''
+        The ONE GPU runner directory of the bundle Ollama may use (exported as
+        OLLAMA_LLM_LIBRARY), and the one the unit warms up before starting.
+        null restores Ollama's autodetection. Ignored when
+        my.ollama.driverLibraryPath is "".
+
+        Why pin, measured on this box (RTX 3090, driver 13.5) with a second
+        `ollama serve` on its own port: unpinned, every start probes cuda_v13,
+        vulkan and cuda_v12 one after another and then re-verifies both CUDA
+        libraries, and nothing -- /api/version included -- answers until that
+        finishes: 28-46s per start (8 runs). Each probe also runs under a ~30s
+        watchdog, and the probe that goes first after boot is the slow one: of
+        the 12 starts in the 2026-10/11 journal, 10 lost at least one CUDA probe
+        to it and 4 lost both and came up on the CPU. Which library survived
+        was luck -- the live server has run cuda_v12 since the 2026-11-26 boot
+        only because cuda_v13 timed out that time. Pinned, there is one probe,
+        and the ExecStartPre warm-up has already paid the first-process cost
+        outside any watchdog.
+
+        cuda_v13 needs a CUDA 13 driver (Windows driver >= 580); after a driver
+        downgrade, set cuda_v12. checks/ollama.nix asserts the directory exists
+        in the bundle, because a pinned name the bundle no longer ships leaves
+        Ollama nothing but the CPU.
+      '';
+    };
+
     models = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = ["nomic-embed-text"];
@@ -158,8 +252,9 @@ in {
 
         Why it matters, from this box's ollama journal for 2026-11: the 274 MiB
         embedder was started 196 times, "llama-server started in" p50 9.4s,
-        p90 22s, max 164s (exec'ing `llama-server --version` alone takes 7-9s
-        here, and each load also waits on a GPU-discovery watchdog). The recall
+        p90 22s, max 164s (a fresh CUDA process alone costs 2-3s here -- see
+        my.ollama.gpuLibrary -- and a load with no model resident first waits
+        out a 3s GPU-memory watchdog it cannot meet). The recall
         hook gives the whole round trip 45s, and when it gives up Ollama
         aborts the half-finished load, so the next prompt starts from zero:
         30 of 69 embeds on 2026-11-28 ended in HTTP 499/400 at ~42s. Resident,
@@ -205,6 +300,19 @@ in {
         };
         Service = {
           Type = "exec";
+          # Warm the GPU up before the server probes it. The first CUDA process
+          # after boot is the slow one -- cuInit + context creation go through
+          # the WSL2 GPU paravirtualisation (dxgkrnl) to the Windows driver,
+          # 2-3s even warm (measured with bare libcuda: cuInit 0.5-0.75s,
+          # primary context 1.1-1.5s, teardown 0.4s), and far longer cold --
+          # and inside `ollama serve`
+          # that first process runs under a ~30s watchdog that, at boot, it
+          # usually lost (see my.ollama.gpuLibrary). Here it has no watchdog
+          # but its own ${toString warmupTimeout}s ceiling, and it always exits 0.
+          ExecStartPre = lib.mkIf gpu "${gpuWarmup}/bin/ollama-gpu-warmup";
+          # systemd's 90s start timeout covers ExecStartPre; a boot-time
+          # warm-up at its ceiling must not get the unit killed.
+          TimeoutStartSec = lib.mkIf gpu (warmupTimeout + 60);
           ExecStart = "${cfg.package}/bin/ollama serve";
           Restart = "always";
           RestartSec = 3;
@@ -229,7 +337,8 @@ in {
               "OLLAMA_MODELS=${cfg.modelsDir}"
             ]
             ++ lib.optional (cfg.driverLibraryPath != "")
-            "LD_LIBRARY_PATH=${cfg.driverLibraryPath}";
+            "LD_LIBRARY_PATH=${cfg.driverLibraryPath}"
+            ++ lib.optional gpu "OLLAMA_LLM_LIBRARY=${cfg.gpuLibrary}";
         };
         Install.WantedBy = ["default.target"];
       };
