@@ -19,7 +19,7 @@
 
   pullModels = pkgs.writeShellApplication {
     name = "ollama-pull-models";
-    runtimeInputs = [cfg.package pkgs.curl pkgs.coreutils];
+    runtimeInputs = [cfg.package pkgs.curl pkgs.coreutils pkgs.jq];
     text = ''
       url="http://${cfg.host}:${toString cfg.port}"
       # `ollama serve` binds a moment after its unit reaches "exec", so poll
@@ -50,6 +50,23 @@
         # manifest check, not a re-download -- so this is safe on every boot.
         echo "ollama-pull-models: ensuring $model"
         ollama pull "$model" || rc=$?
+      done
+
+      # Load the resident models NOW and pin them (keep_alive -1 = never
+      # unload), so the boot pays the cold start instead of the first prompt.
+      # See my.ollama.residentModels for the measurements. The request is an
+      # /api/embed because these are embedding models: Ollama refuses
+      # /api/generate for them. A real input, not "", so the runner is
+      # genuinely exercised once rather than merely spawned.
+      resident=(${lib.escapeShellArgs cfg.residentModels})
+      for model in "''${resident[@]}"; do
+        echo "ollama-pull-models: loading $model and pinning it resident"
+        body="$(jq -nc --arg m "$model" '{model: $m, input: "warm-up", keep_alive: -1}')"
+        if ! curl -sf --connect-timeout 5 --max-time ${toString cfg.residentLoadTimeout} \
+          -H 'content-type: application/json' -d "$body" "$url/api/embed" >/dev/null; then
+          echo "ollama-pull-models: could not load $model; the first recall will pay its cold start." >&2
+          rc=1
+        fi
       done
       exit "$rc"
     '';
@@ -127,6 +144,39 @@ in {
         entities and no way to embed a query returns nothing. The capture model
         (qwen2.5:7b, 4.7 GiB) is deliberately NOT here -- it is pulled on demand
         and its absence costs a capture, not every prompt.
+      '';
+    };
+
+    residentModels = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = ["nomic-embed-text"];
+      description = ''
+        Embedding models loaded as soon as the server answers and pinned in
+        memory for good (keep_alive -1). claude-kg's kg_server.py asks for the
+        same -1 on every embed, which is what keeps them there; this is what
+        makes the very first one warm too.
+
+        Why it matters, from this box's ollama journal for 2026-11: the 274 MiB
+        embedder was started 196 times, "llama-server started in" p50 9.4s,
+        p90 22s, max 164s (exec'ing `llama-server --version` alone takes 7-9s
+        here, and each load also waits on a GPU-discovery watchdog). The recall
+        hook gives the whole round trip 45s, and when it gives up Ollama
+        aborts the half-finished load, so the next prompt starts from zero:
+        30 of 69 embeds on 2026-11-28 ended in HTTP 499/400 at ~42s. Resident,
+        the model holds ~310 MiB of VRAM and answers in 0.13-0.15s.
+
+        Must be pulled, i.e. also listed in my.ollama.models. Embedding models
+        only: the load is an /api/embed request.
+      '';
+    };
+
+    residentLoadTimeout = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 300;
+      description = ''
+        Seconds ollama-models waits for each resident model to load. Generous
+        on purpose -- the worst cold start in the journal was 164s, and this
+        runs at boot where nobody is waiting on it.
       '';
     };
 

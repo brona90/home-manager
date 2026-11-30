@@ -18,12 +18,17 @@
 #                 source, so the guard sees what activation would write.
 #   kgHook     -- the built kg-prompt-recall-hook package, likewise, so the
 #                 guard reads the script that actually gets installed.
+#   ollamaModelsUnit -- the rendered ollama-models oneshot, likewise; its
+#                 ExecStart is the built ollama-pull-models script.
+#   residentModels   -- my.ollama.residentModels from the same configuration.
 #
 # Paths are relative to THIS file, so anything at the repo root reads `../`.
 {
   pkgs,
   ollamaUnit,
   kgHook,
+  ollamaModelsUnit,
+  residentModels,
 }: let
   unitEnv = builtins.concatStringsSep "\n" (ollamaUnit.Service.Environment or []);
 in {
@@ -196,4 +201,101 @@ in {
 
     touch $out
   '';
+
+  # The embedder must be loaded at boot and pinned there, not on a prompt.
+  #
+  # Measured in the 2026-11 ollama journal: 196 cold starts of the 274 MiB
+  # embedder, "llama-server started in" p50 9.4s / max 164s, against a 45s
+  # recall budget -- and when the hook gave up, Ollama aborted the load, so
+  # the next prompt paid it again (30 of 69 embeds on 11-28 ended 499/400).
+  # kg_server.py now asks for keep_alive -1 on every embed; this guard covers
+  # the other half, the boot-time load that makes even the first prompt warm.
+  #
+  # BEHAVIOURAL, not a grep: it runs the very script the ollama-models unit
+  # executes against a fake Ollama on the sandbox's loopback and inspects the
+  # requests that arrive. A grep for "keep_alive" would pass on a comment, on
+  # a string the script never sends, or on a loop over an empty list.
+  ollama-models-pins-embedder-resident =
+    pkgs.runCommand "ollama-models-pins-embedder-resident" {
+      nativeBuildInputs = [pkgs.python3 pkgs.curl pkgs.coreutils];
+      script = ollamaModelsUnit.Service.ExecStart;
+      residentJson = builtins.toJSON residentModels;
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      if [ "$residentJson" = "[]" ]; then
+        fail 'my.ollama.residentModels is empty: nothing pins the embedder.' \
+          'Every prompt after an idle spell would pay a 10-160s cold load.'
+      fi
+
+      export HOME="$TMPDIR"
+      cat > fake.py <<'PY'
+      import http.server, json, sys
+      log = open(sys.argv[1], "a")
+      class H(http.server.BaseHTTPRequestHandler):
+          def _send(self, code, body=b""):
+              self.send_response(code)
+              self.send_header("content-type", "application/json")
+              self.send_header("content-length", str(len(body)))
+              self.end_headers()
+              if self.command != "HEAD":
+                  self.wfile.write(body)
+          def do_HEAD(self):
+              self._send(200)
+          def do_GET(self):
+              self._send(200, b'{"version":"0.0.0"}')
+          def do_POST(self):
+              raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+              log.write(json.dumps({"path": self.path, "body": raw.decode()}) + "\n")
+              log.flush()
+              if self.path == "/api/pull":
+                  self._send(200, b'{"status":"success"}\n')
+              elif self.path == "/api/embed":
+                  self._send(200, b'{"embeddings":[[0.1]]}')
+              else:
+                  self._send(404, b"{}")
+          def log_message(self, *a):
+              pass
+      http.server.ThreadingHTTPServer(("127.0.0.1", 11434), H).serve_forever()
+      PY
+      # Closed descriptors: a background job holding the builder's stdout
+      # would keep the build open after this script exits.
+      python3 fake.py requests.log </dev/null >server.log 2>&1 &
+      server=$!
+      trap 'kill $server 2>/dev/null || true' EXIT
+      up=0
+      for _ in $(seq 1 50); do
+        if curl -sf --max-time 1 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then up=1; break; fi
+        sleep 0.2
+      done
+      [ "$up" -eq 1 ] || fail 'the fake Ollama never came up.' "$(cat server.log)"
+
+      rc=0
+      OLLAMA_HOST=127.0.0.1:11434 timeout 120 "$script" >run.log 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        fail "ollama-pull-models exited $rc against a healthy server:" "$(cat run.log)"
+      fi
+
+      python3 - "$residentJson" requests.log <<'PY'
+      import json, sys
+      want = json.loads(sys.argv[1])
+      reqs = [json.loads(l) for l in open(sys.argv[2])]
+      embeds = [json.loads(r["body"]) for r in reqs if r["path"] == "/api/embed"]
+      bad = []
+      for m in want:
+          hits = [e for e in embeds if e.get("model") == m]
+          if not hits:
+              bad.append(f"{m}: never loaded (no /api/embed request for it)")
+          elif not any(type(e.get("keep_alive")) is int and e["keep_alive"] == -1 for e in hits):
+              bad.append(f"{m}: loaded with keep_alive={hits[-1].get('keep_alive')!r}, not -1;"
+                         " Ollama will unload it and a prompt pays the reload")
+      if bad:
+          print("GUARD: ollama-models does not pin the resident models:")
+          for b in bad:
+              print("       " + b)
+          sys.exit(1)
+      print("ollama-models pins", want)
+      PY
+      touch $out
+    '';
 }
