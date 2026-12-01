@@ -22,6 +22,7 @@
 #   ollamaModelsUnit -- the rendered ollama-models oneshot, likewise; its
 #                 ExecStart is the built ollama-pull-models script.
 #   residentModels   -- my.ollama.residentModels from the same configuration.
+#   cudaArch         -- my.ollama.cudaArch: the GPU's compute capability, "86".
 #
 # Paths are relative to THIS file, so anything at the repo root reads `../`.
 {
@@ -31,6 +32,7 @@
   kgSessionHook,
   ollamaModelsUnit,
   residentModels,
+  cudaArch,
 }: let
   unitEnv = builtins.concatStringsSep "\n" (ollamaUnit.Service.Environment or []);
 in {
@@ -132,6 +134,10 @@ in {
   #   bare name not normalised to :latest            ollama-models-...: healthy
   #                                                  server reported as failed (1)
   #
+  # (Written while the pin was cuda_v13. The default is cuda_v12 since the
+  # same day -- see ollama-gpu-library-has-native-sass, whose matrix re-ran
+  # the warm-up row mirrored: warm-up cuda_v13, pin cuda_v12, caught (1).)
+  #
   # The CPU check was also run for real, from a copy of the built script aimed
   # at a second `ollama serve` on its own port: GPU-loaded embedder exit 0;
   # the same server started without the driver path (CPU) exit 1, "running on
@@ -183,6 +189,120 @@ in {
           "Libraries it opened: $(cat "$TMPDIR"/ld.* 2>/dev/null | grep -oE 'file=[^ ]*libggml-[a-z]+\.so' | sort -u | tr '\n' ' ')"
       fi
       echo "ollama pinned to $gpu_lib, warmed by $(basename "''${warmup#-}") (start timeout ''${startTimeout}s)"
+      touch $out
+    '';
+
+  # The pinned GPU library must carry NATIVE code (SASS) for this GPU, not
+  # just PTX the driver has to JIT-compile on the request path.
+  #
+  # What this replaced: a pin to cuda_v13, which in Ollama 0.33.2 is PTX-only
+  # -- no SASS for any architecture -- while cuda_v12 has sm_86 SASS. Every
+  # kernel then compiles in the driver the first time a process launches it,
+  # and an embedder launches a different set per input length. Live, on the
+  # day the pin shipped: embeds of 0.15-0.2s with one in five at ~4s, and the
+  # 6s recall hook timing out on 3 of 6 prompts.
+  #
+  # MEASURED 2026-11-30, RTX 3090 (sm_86), driver 621.40 / CUDA 13.5: a second
+  # `ollama serve` on :11999 (cwd $HOME, as the unit), the GPU warmed first,
+  # nomic-embed-text loaded, then the same 30 /api/embed calls of 1-1421
+  # tokens. "new JIT files" counts files that appeared in CUDA_CACHE_PATH
+  # during the 30 -- the driver's JIT output.
+  #
+  #   run                                     load    p50   max    >1s  new JIT files
+  #   cuda_v13, empty JIT cache               76.4s   294ms 34.1s  10   11 (on 9 of the slow 10)
+  #     same process, second pass                -    150ms  0.27s  0    0
+  #   cuda_v13, that cache, new process        9.9s   193ms  1.7s   2    0
+  #   cuda_v13, copy of live ~/.nv cache       9.9s   234ms  6.5s   5    3 (5.1-6.5s each)
+  #   cuda_v13, same + CUDA_CACHE_MAXSIZE 4G  10.8s   270ms  6.2s   6    3
+  #   cuda_v12, empty JIT cache               11.8s   216ms  2.6s   3    0
+  #   cuda_v12, CUDA_CACHE_DISABLE=1          10.3s   195ms  1.6s   3    0
+  #   cuda_v12 + 15- and 1800-token warm-up   11.3s   176ms  0.47s  0    0
+  #
+  # So: cuda_v13's slow embeds are JIT (they coincide with new cache files;
+  # cuda_v12 never writes the cache and is unaffected by disabling it), the
+  # cache was not evicting (4 GiB changed nothing; it had simply never seen
+  # those kernels), and cuda_v12's own 1.1-2.6s first-use costs are not JIT
+  # and are what my.ollama.warmupInputWords pays at boot -- which is why
+  # ollama-models-pins-embedder-resident now requires those warm-ups.
+  #
+  # The guard READS THE BINARY: checks/cuda-fatbin-archs.py walks the
+  # .nv_fatbin containers of the pinned libggml-cuda.so (its parse was
+  # cross-checked against NVIDIA's cuobjdump; see that file). A pin by name
+  # proves nothing -- a bundle bump can change what a directory is built for
+  # without renaming it, which is exactly how cuda_v13 looked like the obvious
+  # choice. A parse that finds no fatbin at all fails too, rather than
+  # reading as "no SASS" or as a pass.
+  #
+  # MUTATION MATRIX, 2026-11-30. Each mutant replaced one anchor in a pristine
+  # modules/ollama/default.nix (or, for the parse row, this file), the named
+  # guards were built alone and their exit codes read, and both files were
+  # restored and their sha256 compared after every case. Every failure is a
+  # GUARD: line, none a build error:
+  #
+  #   MUTANT                                        CAUGHT BY (exit)
+  #   none (control)                                nothing: this guard, -models-
+  #                                                 and -pins-gpu-library PASS (0)
+  #   gpuLibrary default back to cuda_v13           this guard: no sm_86 SASS (1);
+  #                                                 ollama-unit-pins-gpu-library
+  #                                                 PASSES it (0) -- as it did #67
+  #   cudaArch 86 -> 87                             this guard: no sm_87 SASS (1)
+  #   guard reads a .so with no fatbin              this guard: parser exit 2 (1)
+  #   warm-up warms cuda_v13, pin cuda_v12          -pins-gpu-library: never
+  #                                                 opened (1)
+  #   warmupInputWords [13 1800] -> [1800]          -models-: no short warm-up (1)
+  #   warmupInputWords [13 1800] -> [13]            -models-: no long warm-up (1)
+  #   warmupInputWords -> []                        -models-: neither (1)
+  #   warm-up input ignores its length              -models-: neither (1)
+  #   warm-up skipped (`continue` before it)        -models-: neither (1)
+  #
+  # The two one-length rows first failed as BUILD errors, not detections: the
+  # warm-up loop iterated a bare word list, and a one-element one is SC2043,
+  # which writeShellApplication's shellcheck turns into a build failure. A
+  # real bug -- `warmupInputWords = [1800]` would have broken `hms` -- fixed
+  # with an array, after which both rows fail with the GUARD: line above.
+  #
+  # To re-run one: mutate the anchor, then
+  #   nix build .#checks.x86_64-linux.ollama-gpu-library-has-native-sass --no-link; echo $?
+  ollama-gpu-library-has-native-sass =
+    pkgs.runCommand "ollama-gpu-library-has-native-sass" {
+      nativeBuildInputs = [pkgs.python3];
+      inherit unitEnv cudaArch;
+      passAsFile = ["unitEnv"];
+      execStart = ollamaUnit.Service.ExecStart;
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      gpu_lib=$(sed -n 's/^OLLAMA_LLM_LIBRARY=//p' "$unitEnvPath")
+      if [ -z "$gpu_lib" ]; then
+        fail 'the ollama unit pins no OLLAMA_LLM_LIBRARY, so nothing says which CUDA build runs.' \
+          'See ollama-unit-pins-gpu-library for why it must be pinned.'
+      fi
+      server_bin=''${execStart%% *}
+      cuda_so=$(dirname "$(dirname "$server_bin")")/lib/ollama/$gpu_lib/libggml-cuda.so
+      if [ ! -f "$cuda_so" ]; then
+        fail "OLLAMA_LLM_LIBRARY=$gpu_lib, but there is no $cuda_so."
+      fi
+
+      rc=0
+      python3 ${./cuda-fatbin-archs.py} "$cuda_so" >archs.txt || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        fail "could not read the GPU code in $gpu_lib/libggml-cuda.so (parser exit $rc):" \
+          "$(cat archs.txt)" \
+          'A library with no fatbin is no CUDA build at all; never treat that as a pass.'
+      fi
+      sass=$(sed -n 's/^sass *//p' archs.txt)
+      ptx=$(sed -n 's/^ptx *//p' archs.txt)
+      case " $sass " in
+        *" $cudaArch "*) ;;
+        *)
+          fail "OLLAMA_LLM_LIBRARY=$gpu_lib has no SASS for sm_$cudaArch (my.ollama.cudaArch)." \
+            "SASS: ''${sass:-none}   PTX: ''${ptx:-none}" \
+            'Without native code the driver JIT-compiles every kernel from PTX the first time' \
+            'a process launches it -- seconds per new input shape, on the request path. Pin the' \
+            'library that has SASS for this GPU (cuda_v12 for sm_86), or correct cudaArch.'
+          ;;
+      esac
+      echo "ollama $gpu_lib has sm_$cudaArch SASS ($(sed -n 's/^containers //p' archs.txt) fatbin containers)"
       touch $out
     '';
 
@@ -547,6 +667,11 @@ in {
   # kg_server.py now asks for keep_alive -1 on every embed; this guard covers
   # the other half, the boot-time load that makes even the first prompt warm.
   #
+  # Since 2026-11-30 it also requires, per resident model, one short (8-64
+  # word) and one long (>=1024 word) warm-up embed: a fresh runner's
+  # first-use costs, 1.1-2.6s each, measured on exactly those lengths. See
+  # ollama-gpu-library-has-native-sass for the table and the mutation matrix.
+  #
   # BEHAVIOURAL, not a grep: it runs the very script the ollama-models unit
   # executes against a fake Ollama on the sandbox's loopback and inspects the
   # requests that arrive. A grep for "keep_alive" would pass on a comment, on
@@ -626,6 +751,9 @@ in {
       reqs = [json.loads(l) for l in open(sys.argv[2])]
       embeds = [json.loads(r["body"]) for r in reqs if r["path"] == "/api/embed"]
       bad = []
+      def words(e):
+          i = e.get("input")
+          return len(i.split()) if isinstance(i, str) else 0
       for m in want:
           hits = [e for e in embeds if e.get("model") == m]
           if not hits:
@@ -633,8 +761,20 @@ in {
           elif not any(type(e.get("keep_alive")) is int and e["keep_alive"] == -1 for e in hits):
               bad.append(f"{m}: loaded with keep_alive={hits[-1].get('keep_alive')!r}, not -1;"
                          " Ollama will unload it and a prompt pays the reload")
+          # The first-use costs a fresh runner pays even with native GPU code
+          # fell on a 19-token input and on 724-1421-token ones, never on the
+          # 1-word load request (see my.ollama.warmupInputWords). These bounds
+          # are this guard's own, not the option's, so emptying the option
+          # cannot move them.
+          n = sorted(words(e) for e in hits)
+          if not any(8 <= w <= 64 for w in n):
+              bad.append(f"{m}: no short (8-64 word) warm-up embed; got word counts {n}."
+                         " The first ~19-token prompt after boot pays 1.1-2.6s")
+          if not any(w >= 1024 for w in n):
+              bad.append(f"{m}: no long (>=1024 word) warm-up embed; got word counts {n}."
+                         " The first long prompt after boot pays 1.1-2.3s")
       if bad:
-          print("GUARD: ollama-models does not pin the resident models:")
+          print("GUARD: ollama-models does not pin and warm the resident models:")
           for b in bad:
               print("       " + b)
           sys.exit(1)

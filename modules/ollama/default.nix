@@ -107,7 +107,23 @@
           -H 'content-type: application/json' -d "$body" "$url/api/embed" >/dev/null; then
           echo "ollama-pull-models: could not load $model; the first recall will pay its cold start." >&2
           rc=1
+          continue
         fi
+        # ...then pay the runner's first-use costs per input SHAPE here too;
+        # see my.ollama.warmupInputWords. The input is N copies of one word,
+        # built by jq so no length ever reaches a command line. An array for
+        # the same SC2043 reason as `models` above: a one-length list written
+        # as a bare word list fails the build.
+        warm_words=(${toString cfg.warmupInputWords})
+        for words in "''${warm_words[@]}"; do
+          body="$(jq -nc --arg m "$model" --argjson n "$words" \
+            '{model: $m, keep_alive: -1, input: ([range($n)] | map("warm") | join(" "))}')"
+          if ! curl -sf --connect-timeout 5 --max-time ${toString cfg.residentLoadTimeout} \
+            -H 'content-type: application/json' -d "$body" "$url/api/embed" >/dev/null; then
+            echo "ollama-pull-models: the $words-word warm-up embed for $model failed; the first prompt of that length pays its first-use cost." >&2
+            rc=1
+          fi
+        done
       done
       ${lib.optionalString gpu ''
 
@@ -202,7 +218,7 @@ in {
 
     gpuLibrary = lib.mkOption {
       type = lib.types.nullOr (lib.types.enum ["cuda_v12" "cuda_v13"]);
-      default = "cuda_v13";
+      default = "cuda_v12";
       description = ''
         The ONE GPU runner directory of the bundle Ollama may use (exported as
         OLLAMA_LLM_LIBRARY), and the one the unit warms up before starting.
@@ -222,10 +238,50 @@ in {
         and the ExecStartPre warm-up has already paid the first-process cost
         outside any watchdog.
 
-        cuda_v13 needs a CUDA 13 driver (Windows driver >= 580); after a driver
-        downgrade, set cuda_v12. checks/ollama.nix asserts the directory exists
-        in the bundle, because a pinned name the bundle no longer ships leaves
+        WHICH library: cuda_v12, because it is the one that carries machine
+        code for this GPU. The pin first shipped as cuda_v13 on the reasoning
+        "newest toolkit, and the driver supports it" -- wrong, and measured
+        wrong the same day. Ollama 0.33.2 builds its cuda_v13 libggml-cuda.so
+        as PTX ONLY (no SASS for any architecture; read with cuobjdump 13.5
+        --list-elf, which lists nothing, and by checks/cuda-fatbin-archs.py),
+        while cuda_v12 carries SASS for sm_60..sm_120 including this RTX
+        3090's sm_86. PTX has to be JIT-compiled by the driver, kernel by
+        kernel, the first time a process launches each one -- and an embedder
+        launches a different set for each new input length. Measured with a
+        second `ollama serve` on its own port, the same 30 embeds of 1-1421
+        tokens (the table is in checks/ollama.nix): on an empty
+        CUDA_CACHE_PATH cuda_v13 took 76s to load the embedder and up to 34s
+        per embed, 10 of 30 over 1s, nine of them adding files to the JIT
+        cache; on a copy of the live ~/.nv/ComputeCache it still JIT-compiled
+        3 lengths at 5.1-6.5s each. cuda_v12 loaded in 10-12s, never wrote
+        the cache, and ran the same 30 just as fast with the cache disabled
+        outright. Live, that JIT was the "most embeds 0.2s, one in five 4s"
+        pattern that blew the 6s recall budget. A bigger CUDA_CACHE_MAXSIZE
+        (4 GiB) changed nothing -- the cache was not evicting, it simply had
+        never seen those kernels -- so the unit sets none. This is why
+        my.ollama.cudaArch exists and the guard checks the pinned library has
+        SASS for it.
+
+        Set cuda_v13 only for a GPU cuda_v12 has no code for at all (e.g.
+        sm_87, sm_103, sm_110, sm_121), and then expect a JIT stall per new
+        kernel per cache. checks/ollama.nix asserts the directory exists in
+        the bundle, because a pinned name the bundle no longer ships leaves
         Ollama nothing but the CPU.
+      '';
+    };
+
+    cudaArch = lib.mkOption {
+      type = lib.types.strMatching "[0-9]+";
+      default = "86";
+      example = "89";
+      description = ''
+        The GPU's compute capability without the dot -- `nvidia-smi
+        --query-gpu=compute_cap --format=csv` prints 8.6 for the RTX 3090
+        this defaults to, the only GPU host. Not used at run time: it is the
+        fact checks/ollama.nix needs to refuse a my.ollama.gpuLibrary whose
+        libggml-cuda.so has no SASS (native machine code) for this GPU and
+        would therefore be JIT-compiled from PTX on the request path. Change
+        it with the GPU.
       '';
     };
 
@@ -262,6 +318,28 @@ in {
 
         Must be pulled, i.e. also listed in my.ollama.models. Embedding models
         only: the load is an /api/embed request.
+      '';
+    };
+
+    warmupInputWords = lib.mkOption {
+      type = lib.types.listOf lib.types.ints.positive;
+      default = [13 1800];
+      description = ''
+        Lengths, in words, of the extra embeds ollama-models sends each
+        resident model right after loading it. A fresh runner pays a one-off
+        cost the first time it meets some input lengths, even with native GPU
+        code (see my.ollama.gpuLibrary). Measured on cuda_v12, 30 embeds of
+        1-1421 tokens in a fresh runner, three runs: 3-4 of them took
+        1.1-2.6s, always the 19-token one and the 724-1421-token ones, and none wrote
+        the JIT cache -- so this is not JIT; which first-time setup it is
+        (kernel path change, GPU memory pool growth) was not isolated. After a
+        15-token and an 1800-token embed the slowest of the 30 was 0.47s, and
+        those two cost ~6.5s once, at boot, where nobody waits on them.
+
+        1800 words of one repeated word is ~1800 tokens, just inside the
+        embedder's 2048-token context; a longer input is truncated, so a
+        model with a smaller context still gets its largest shape.
+        checks/ollama.nix requires one short and one long warm-up embed.
       '';
     };
 
