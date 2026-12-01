@@ -120,7 +120,8 @@ bug — work out what it was protecting before you touch the guard itself.
 | `ollama-unit-path-is-store-only` | the Ollama unit's `PATH` is store-only, never a baked interactive one |
 | `ollama-unit-exports-driver-libs` | the Ollama unit exports `LD_LIBRARY_PATH` so the GPU is actually used |
 | `ollama-unit-pins-gpu-library` | the Ollama unit pins `OLLAMA_LLM_LIBRARY` to a GPU library the bundle really ships, and its `ExecStartPre` warm-up, run in the sandbox, opens that same `libggml-cuda.so`, exits 0 with no GPU, and fits a `TimeoutStartSec` above systemd's 90 s (unpinned, boot-time discovery lost every CUDA probe and served on the CPU at 4 of 12 starts) |
-| `ollama-models-pins-embedder-resident` | the boot-time `ollama-pull-models` script, run against a fake Ollama, loads every `my.ollama.residentModels` entry with `keep_alive: -1` (a cold embedder costs 10-160s here, more than the recall budget), and fails, saying so, when they land on the CPU (`size_vram` 0) |
+| `ollama-gpu-library-has-native-sass` | the pinned `libggml-cuda.so` carries SASS for `my.ollama.cudaArch` (read from its fatbin), so kernels are never JIT-compiled from PTX on the request path (`cuda_v13` is PTX-only: 76s loads, ~4s embeds one prompt in five) |
+| `ollama-models-pins-embedder-resident` | the boot-time `ollama-pull-models` script, run against a fake Ollama, loads every `my.ollama.residentModels` entry with `keep_alive: -1` (a cold embedder costs 10-160s here, more than the recall budget) and then sends it one short and one long warm-up embed (`my.ollama.warmupInputWords`), and fails, saying so, when they land on the CPU (`size_vram` 0) |
 | `kg-recall-hook-probes-before-spending` | the kg recall hook probes the embedder first, reports failure, and never blocks the prompt |
 | `kg-read-hooks-stay-in-budget` | both kg read hooks, run against a fake backend that answers the probe and then stalls, give up within a few seconds; a hard failure or a second timeout trips the circuit breaker, after which they cost ~0s and ask the backend nothing; `resume`/`fork` only probe |
 | `ci-emacs-gate` | `build-home` has no job-level `if` (that is what made it skip on every PR), exactly one of its steps runs `verify.sh`, and nothing in `ci.yml` runs Emacs with `--batch` |
@@ -145,7 +146,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (31 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (32 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough
