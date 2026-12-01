@@ -6,8 +6,18 @@ Stands in for Ollama AND Qdrant at once for checks/ollama.nix
 nothing looks wrong, and the real work never comes back.
 
   GET  /api/tags                      -> a model list naming nomic-embed-text
+  GET  /collections                   -> the three collections kg_server makes
   POST /collections/<c>/points/count  -> {"result": {"count": 3}}
+  POST /api/embed, any other model    -> 404 "model not found", as Ollama does
   anything else                       -> read the request, then sleep STALL_S
+
+/collections and the 404 exist since the prompt hook stopped probing
+/api/tags (2026-12-01): it now learns of a missing model from the embed
+itself, so the embed has to be reachable -- past kg_server's collection
+check -- and has to answer for a model the server lacks the way the real one
+does (measured that day: HTTP 404, {"error":"model \"x\" not found, try
+pulling it first"}). The embed for the model it HAS still stalls, which is the
+"backend answering, recall never coming back" case the guard is about.
 
 Every request is appended to LOG_FILE as "<METHOD> <path>", so the guard can
 tell "the hook skipped the backend" (no line) from "the hook asked and gave
@@ -30,28 +40,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep the build log for the guard's own output
         pass
 
-    def _record(self):
-        with open(LOG_FILE, "a") as f:
-            f.write(f"{self.command} {self.path}\n")
-        n = int(self.headers.get("Content-Length") or 0)
-        if n:
-            self.rfile.read(n)
-
-    def _json(self, obj):
+    def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def _handle(self):
-        self._record()
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        with open(LOG_FILE, "a") as f:
+            f.write(f"{self.command} {self.path}\n")
         path = self.path.split("?")[0]
         if self.command == "GET" and path == "/api/tags":
             return self._json({"models": [{"name": "nomic-embed-text:latest"}]})
+        if self.command == "GET" and path == "/collections":
+            return self._json({"result": {"collections": [
+                {"name": "entities"}, {"name": "relations"}, {"name": "documents"}]}})
         if self.command == "POST" and path.endswith("/points/count"):
             return self._json({"result": {"count": 3}, "status": "ok"})
+        if self.command == "POST" and path == "/api/embed":
+            try:
+                model = json.loads(raw or b"{}").get("model", "")
+            except ValueError:
+                model = ""
+            if model.split(":")[0] != "nomic-embed-text":
+                return self._json({"error": f'model "{model}" not found, try pulling it first'}, 404)
         time.sleep(STALL_S)
 
     do_GET = do_POST = do_PUT = _handle

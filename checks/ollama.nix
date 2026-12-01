@@ -27,6 +27,7 @@
 #   kgHook     -- the built kg-prompt-recall-hook package, likewise, so the
 #                 guard reads the script that actually gets installed.
 #   kgSessionHook -- the built kg-session-start-hook package, likewise.
+#   kgPackage  -- the built claude-kg package, for kg-recall-service.
 #   ollamaModelsUnit -- the rendered ollama-models oneshot, likewise; its
 #                 ExecStart is the built ollama-pull-models script.
 #   residentModels   -- my.ollama.residentModels from the same configuration.
@@ -38,6 +39,7 @@
   ollamaUnit,
   kgHook,
   kgSessionHook,
+  kgPackage,
   ollamaModelsUnit,
   residentModels,
   cudaArch,
@@ -318,8 +320,8 @@ in {
       touch $out
     '';
 
-  # The recall hook must decide whether the embedder is alive BEFORE it spends
-  # anything, and must say so when it is not.
+  # The read-side hooks must bound every backend call, keep the exit code of
+  # the recall, and say why when it fails.
   #
   # What this replaced: `kg recall ... 2>/dev/null | jq ... || true` followed by
   # `if [ -z "$digest" ]; then exit 0`. Three silencers on one line -- stderr
@@ -328,8 +330,19 @@ in {
   # success. Measured against an unreachable embedder: 123.5s of blocking, zero
   # bytes, exit 0 -- byte-identical to "nothing relevant found", and more than
   # the hook's entire 60s Claude Code budget.
+  #
+  # SINCE 2026-12-01 the PROMPT hook no longer probes /api/tags: the probe was
+  # a round trip on every prompt to learn what the recall's own error already
+  # says (kg_server's 5s connect bound, and kg_hook._classify naming the
+  # backend). So the "probe precedes the recall" rule below now reads the
+  # SESSION-START hook, which still probes, and the prompt hook is held to the
+  # rest -- a bounded service call, a bounded and unsilenced fallback, never
+  # exit 2 -- here, and to "an unreachable embedder is reported, fast, as one
+  # strike" by case H of kg-read-hooks-stay-in-budget, which RUNS it against a
+  # refused port instead of grepping for a branch.
   kg-recall-hook-probes-before-spending = pkgs.runCommand "kg-recall-hook-probes-before-spending" {} ''
-    hook=${kgHook}/bin/kg-prompt-recall-hook
+    prompt_hook=${kgHook}/bin/kg-prompt-recall-hook
+    session_hook=${kgSessionHook}/bin/kg-session-start-hook
 
     # Grep the CODE, not the prose. Every check below runs against a
     # comment-stripped copy, because the first version of this guard did not
@@ -339,7 +352,8 @@ in {
     # completes" behind, the grep matched it, and the guard passed on a hook
     # with an unbounded probe. Mutation-testing this guard is what found that;
     # a guard that reads its own documentation asserts nothing.
-    grep -v '^[[:space:]]*#' "$hook" > code.sh || true
+    grep -v '^[[:space:]]*#' "$prompt_hook" > prompt.sh || true
+    grep -v '^[[:space:]]*#' "$session_hook" > session.sh || true
 
     fail() {
       echo "GUARD: $1"
@@ -348,91 +362,93 @@ in {
       exit 1
     }
 
-    # The anchor is `kg recall "` -- WITH the double quote -- and that detail
-    # is load-bearing. A bare `kg recall` also matches this hook's own
-    # diagnostic, printf 'claude-kg: recall FAILED (kg recall exited %s)...',
-    # whose arguments contain `head -c 300 ... | tr`. Anchoring without the
-    # quote made this guard fail on a CLEAN tree by "finding" that pipe, which
-    # in turn made two of its mutation tests look detected when they were only
-    # hitting the same false positive. Found by mutation-testing the guard
-    # itself; do not loosen it back.
+    # The anchors carry their opening double quote -- `kg recall "` and
+    # `kg prompt-hook "` -- and that detail is load-bearing. A bare `kg recall`
+    # also matched the old hook's own diagnostic, printf 'claude-kg: recall
+    # FAILED (kg recall exited %s)...', whose arguments contain `head -c 300
+    # ... | tr`. Anchoring without the quote made this guard fail on a CLEAN
+    # tree by "finding" that pipe. Found by mutation-testing the guard itself;
+    # do not loosen it back.
     #
-    # The recall STATEMENT is that line plus the two before it: the call is
-    # wrapped across lines by `timeout N \`, so a single-line grep would see
-    # only half of it. `||` is squashed to _OR_ first so the shell's
-    # or-operator is never mistaken for a pipe by check 4.
-    stmt=$(grep -B2 'kg recall "' code.sh | tr '\n' ' ' | sed 's/||/ _OR_ /g' || true)
+    # A STATEMENT is the anchored line plus the lines around it: each call is
+    # wrapped (`timeout N \`, the call, `|| rc=$?`), so a single-line grep sees
+    # only part of it. `||` is squashed to _OR_ first so the shell's
+    # or-operator is never mistaken for a pipe.
+    statement() { { grep -B2 -A1 "$1" "$2" || true; } | tr '\n' ' ' | sed 's/||/ _OR_ /g'; }
 
-    # 1. A bounded probe must exist, and must run BEFORE any recall.
-    probe_line=$(grep -n 'api/tags' code.sh | head -1 | cut -d: -f1 || true)
-    recall_line=$(grep -n 'kg recall "' code.sh | head -1 | cut -d: -f1 || true)
+    # held FILE ANCHOR NAME: the call is bounded, its exit code is its own,
+    # and nothing silences it.
+    held() {
+      local stmt
+      if ! grep -q "$2" "$1"; then
+        fail "$3 is gone from $1."
+      fi
+      stmt=$(statement "$2" "$1")
+      if ! printf '%s' "$stmt" | grep -qE 'timeout (-k [0-9]+ )?("?\$|[0-9])'; then
+        fail "$3 in $1 is not wrapped in a timeout." \
+          'Nothing else catches a backend that accepts the connection and then stalls.'
+      fi
+      # A pipeline reports the status of its LAST member; `kg recall | jq`
+      # reported jq's success and threw the recall failure away.
+      if printf '%s' "$stmt" | grep -q '|'; then
+        fail "$3 in $1 pipes into another command." \
+          'Capture with `|| rc=$?` and parse in a separate step.'
+      fi
+      if printf '%s' "$stmt" | grep -q '2>/dev/null'; then
+        fail "$3 in $1 sends stderr to /dev/null." \
+          'Its stderr is the only evidence of WHY a recall failed.'
+      fi
+      if printf '%s' "$stmt" | grep -qE '_OR_ +true'; then
+        fail "$3 in $1 is swallowed by || true." \
+          'That converts every backend failure into a successful empty result.'
+      fi
+    }
+
+    # 1. Session start: a bounded probe, BEFORE its recall.
+    probe_line=$(grep -n 'api/tags' session.sh | head -1 | cut -d: -f1 || true)
+    recall_line=$(grep -n 'kg recall "' session.sh | head -1 | cut -d: -f1 || true)
     if [ -z "$probe_line" ]; then
-      fail 'kg-prompt-recall-hook never probes the embedder.' \
-        'Without a probe an absent backend costs 123s of silence per prompt.'
+      fail 'kg-session-start-hook never probes the embedder.' \
+        'Without a probe an absent backend costs 123s of silence per session.'
     fi
-    if [ -z "$recall_line" ]; then
-      fail 'kg-prompt-recall-hook no longer calls `kg recall`.'
+    if [ -z "$recall_line" ] || [ "$probe_line" -ge "$recall_line" ]; then
+      fail "the session-start probe (line $probe_line) does not precede its recall (line ''${recall_line:-none})."
     fi
-    if [ "$probe_line" -ge "$recall_line" ]; then
-      fail "the probe (line $probe_line) does not precede the recall (line $recall_line)." \
-        'Probing after the expensive call defeats the entire purpose.'
+    probe=$({ grep -B1 -A1 'api/tags' session.sh || true; } | tr '\n' ' ')
+    if ! printf '%s' "$probe" | grep -q -- '--connect-timeout' \
+      || ! printf '%s' "$probe" | grep -q -- '--max-time'; then
+      fail 'the session-start embedder probe is not bounded by both --connect-timeout and --max-time.' \
+        'A black-holed address never completes the handshake; an overloaded one stalls after it.'
+    fi
+    held session.sh 'kg recall "' 'the session-start kg recall'
+
+    # 2. Prompt: the service call is bounded at both ends. It runs on every
+    #    prompt, so an unbounded one is the 45s stall again.
+    svc=$({ grep -B4 -A1 '"$recall_url"' prompt.sh || true; } | tr '\n' ' ')
+    if ! printf '%s' "$svc" | grep -q 'curl'; then
+      fail 'kg-prompt-recall-hook no longer asks kg-recall-service with curl.'
+    fi
+    if ! printf '%s' "$svc" | grep -q -- '--connect-timeout' \
+      || ! printf '%s' "$svc" | grep -q -- '--max-time'; then
+      fail 'the prompt hook calls kg-recall-service without both --connect-timeout and --max-time.' \
+        'Inside WSL a connection to an unbound port hangs until the connect timeout.'
     fi
 
-    # 2. An unbounded probe is not a probe. A black-holed address never
-    #    completes a handshake; an overloaded one connects and then stalls.
-    #    Both ends must be capped.
-    if ! grep -q -- '--connect-timeout' code.sh; then
-      fail 'the embedder probe has no --connect-timeout.'
-    fi
-    if ! grep -q -- '--max-time' code.sh; then
-      fail 'the embedder probe has no --max-time.'
-    fi
+    # 3. Prompt: the fallback recall is bounded and unsilenced.
+    held prompt.sh 'kg prompt-hook "' 'the prompt fallback kg prompt-hook'
 
-    # 3. The recall itself must be bounded too, for the one case the probe
-    #    cannot catch: a server that accepts the connection and then hangs.
-    #    The bound may be a literal or the remaining budget in a variable,
-    #    optionally with a kill grace; kg-read-hooks-stay-in-budget below is
-    #    what proves the bound actually holds.
-    if ! printf '%s' "$stmt" | grep -qE 'timeout (-k [0-9]+ )?("?\$|[0-9])'; then
-      fail '`kg recall` is not wrapped in a `timeout`.' \
-        'The probe cannot catch a backend that answers and then stalls.'
-    fi
-
-    # 4. The exit code must come from `kg recall` itself, never from the tail
-    #    of a pipeline. `kg recall ... | jq` reports JQ's success and throws
-    #    the recall failure away; that exact defect is what made this hook
-    #    unable to tell a dead backend from an empty graph.
-    if printf '%s' "$stmt" | grep -q '|'; then
-      fail '`kg recall` pipes into another command.' \
-        'A pipeline reports the exit status of its LAST member, so the' \
-        'recall failure is silently discarded. Capture to a variable with' \
-        '`|| rc=$?` and parse it in a separate step.'
-    fi
-
-    # 5. ...and it must not be silenced by hand either.
-    if printf '%s' "$stmt" | grep -q '2>/dev/null'; then
-      fail 'the `kg recall` call sends stderr to /dev/null.' \
-        'Its stderr is the only evidence of WHY a recall failed.'
-    fi
-    if printf '%s' "$stmt" | grep -qE '_OR_ +true'; then
-      fail 'the `kg recall` call is swallowed by `|| true`.' \
-        'That converts every backend failure into a successful empty result.'
-    fi
-
-    # 6. The unreachable branch has to tell somebody. On a UserPromptSubmit
-    #    hook stdout is injected into the MODEL's context, not shown to the
-    #    user; stderr plus a non-zero exit is what Claude Code surfaces.
-    if ! grep -A3 'UNREACHABLE' code.sh | grep -q '>&2'; then
-      fail 'the unreachable branch does not report on stderr.' \
-        'stdout goes to the model, not to the user who needs to fix it.'
-    fi
-
-    # 7. ...but it must never BLOCK the prompt. Exit code 2 is Claude Code's
-    #    "reject this prompt" signal for UserPromptSubmit. A missing embedder
-    #    must degrade the turn, never cancel the user's work.
-    if grep -qE '^[[:space:]]*exit 2[[:space:]]*$' code.sh; then
-      fail 'the hook can exit 2, which BLOCKS the user prompt.' \
+    # 4. Neither path may BLOCK the prompt. Exit code 2 is Claude Code's
+    #    "reject this prompt" signal for UserPromptSubmit; a missing embedder
+    #    must degrade the turn, never cancel the user's work. The fallback's
+    #    own code is passed through only for 0 and 1.
+    if grep -qE '^[[:space:]]*exit 2[[:space:]]*$' prompt.sh; then
+      fail 'the prompt hook can exit 2, which BLOCKS the user prompt.' \
         'Use exit 1: non-blocking, and its stderr is still surfaced.'
+    fi
+    if grep -q 'exit "$recall_rc"' prompt.sh \
+      && ! grep -qE '^[[:space:]]*0 \| 1\) exit "\$recall_rc"' prompt.sh; then
+      fail "the prompt hook passes the fallback's exit code through unfiltered;" \
+        'only 0 and 1 may reach Claude Code (2 would block the prompt).'
     fi
 
     touch $out
@@ -498,12 +514,37 @@ in {
   # fixed-45s mutant, because a `timeout' wrapper is present -- which is
   # exactly how the 45s stall shipped. Only this guard's clock refuses it.
   #
+  # SECOND MATRIX, 2026-12-01, when the prompt recall moved into kg_hook.py
+  # behind kg-recall-service and the prompt hook lost its probe (cases H, I
+  # and S were added for it). Same method: one anchor per mutant in a pristine
+  # copy, the named check built alone, exit code read, file restored and its
+  # sha256 compared (all matched). Control: this guard and
+  # kg-recall-hook-probes-before-spending PASS (0).
+  #
+  #   MUTANT                                          CAUGHT BY
+  #   unreachable embedder = 2 strikes (kg_hook)      package unit test (1)
+  #   activating ollama ignored (kg_hook)             I: no notice      (1)
+  #   session-start unreachable back to 2 strikes     H: 2 strikes      (1)
+  #   session-start ignores activating                I: no notice      (1)
+  #   service ignores its 4s budget (60s)             S1: HTTP 000      (1)
+  #   recall depth back to 1                          package unit test (1)
+  #   prompt truncation removed                       package unit test (1)
+  #   service curl loses --max-time                   probes-before-spending (1)
+  #   fallback not wrapped in timeout                 probes-before-spending (1)
+  #   fallback exit code passed through incl. 2       probes-before-spending (1)
+  #
+  # The three "package unit test" rows fail this guard's BUILD -- the hook
+  # depends on the package, whose installCheck runs tests/test_prompt_hook.py
+  # -- which is a detection by a test written for exactly that rule, not a
+  # malformed mutant: each one is a one-token change that builds when the
+  # test is removed.
+  #
   # To re-run one: mutate the anchor, then
   #   nix build .#checks.x86_64-linux.kg-read-hooks-stay-in-budget --no-link; echo $?
   # and read the exit code; put the file back and compare its digest.
   kg-read-hooks-stay-in-budget =
     pkgs.runCommand "kg-read-hooks-stay-in-budget" {
-      nativeBuildInputs = [pkgs.python3 pkgs.git pkgs.coreutils pkgs.gnugrep];
+      nativeBuildInputs = [pkgs.python3 pkgs.git pkgs.coreutils pkgs.gnugrep pkgs.curl];
     } ''
       prompt_hook=${kgHook}/bin/kg-prompt-recall-hook
       session_hook=${kgSessionHook}/bin/kg-session-start-hook
@@ -548,6 +589,12 @@ in {
       port=$(cat "$TMPDIR/port")
       export OLLAMA_URL="http://127.0.0.1:$port"
       export QDRANT_URL="http://127.0.0.1:$port"
+      # The cases up to I run the shell hook's own fallback path; the
+      # resident service gets its own cases (S) further down.
+      export KG_RECALL_URL=""
+      # A port nothing listens on: bound, then released.
+      free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
+      closed_port=$(free_port)
 
       # A repository, so the session-start hook has a seed and runs recall.
       git init -q "$TMPDIR/repo"
@@ -665,6 +712,108 @@ in {
       [ "$(strikes)" -ge 2 ] || fail 'G: a hard failure did not trip the breaker at once.'
       EMBED_MODEL=no-such-model run "$prompt_hook" "$prompt"
       [ "$(asked)" -eq 0 ] || fail 'G: after a hard failure the next prompt still contacted the backend.'
+
+      # H. The embedder does not answer at all (refused here; under WSL2 the
+      #    same thing hangs to kg_server's 5s connect bound). The prompt hook
+      #    has no probe since 2026-12-01, so this is what proves it still
+      #    reports it, inside the budget, on stderr -- and as ONE strike:
+      #    after a WSL boot that is Ollama not having bound its port yet.
+      rm -f "$breaker"
+      OLLAMA_URL="http://127.0.0.1:$closed_port" run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "H: prompt hook exited $rc with the embedder refusing; want 1."
+      [ "$ms" -le "$PROMPT_CEILING_MS" ] || fail "H: prompt hook took ''${ms}ms with the embedder refusing (ceiling ''${PROMPT_CEILING_MS}ms)."
+      grep -q 'embedder UNREACHABLE' "$hook_err" || fail 'H: an unreachable embedder was not reported as such on stderr.'
+      [ "$(strikes)" -eq 1 ] || fail "H: an unreachable embedder left $(strikes) strike(s); want exactly 1." \
+        'Two paused recall for the whole cooldown after every WSL boot.'
+      # ...and the session-start probe agrees.
+      rm -f "$breaker"
+      OLLAMA_URL="http://127.0.0.1:$closed_port" run "$session_hook" '{"source":"resume"}'
+      grep -q 'NOT REACHABLE' "$hook_out" || fail 'H: session-start did not report the unreachable embedder.'
+      [ "$(strikes)" -eq 1 ] || fail "H: session-start counted an unreachable embedder as $(strikes) strike(s); want 1."
+
+      # I. The ollama unit is still `activating': no strike at all, a notice,
+      #    and the prompt hook does not even ask the backend. systemctl is a
+      #    stand-in on PATH; on the machine it is the host's /usr/bin one.
+      mkdir -p "$TMPDIR/stub"
+      printf '#!/bin/sh\necho activating\n' > "$TMPDIR/stub/systemctl"
+      chmod +x "$TMPDIR/stub/systemctl"
+      rm -f "$breaker"
+      PATH="$TMPDIR/stub:$PATH" run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "I: prompt hook exited $rc with ollama activating; want 1 (reported, non-blocking)."
+      grep -q 'still starting' "$hook_err" || fail 'I: prompt hook did not say the embedder is still starting.'
+      [ "$(strikes)" -eq 0 ] || fail "I: an activating embedder left $(strikes) strike(s); want 0."
+      [ "$(asked)" -eq 0 ] || fail 'I: prompt hook asked the backend while ollama was activating.'
+      OLLAMA_URL="http://127.0.0.1:$closed_port" PATH="$TMPDIR/stub:$PATH" run "$session_hook" '{"source":"resume"}'
+      grep -q 'still starting' "$hook_out" || fail 'I: session-start did not say the embedder is still starting.'
+      [ "$(strikes)" -eq 0 ] || fail "I: session-start counted an activating embedder as $(strikes) strike(s); want 0."
+
+      # S. The resident service -- kg-recall-service, the binary its unit
+      #    runs. Same rules, its own smaller budget (4s here, as the unit's
+      #    default), and the 200/503 protocol both callers depend on.
+      svc_pids=""
+      trap 'kill "$srv" $svc_pids 2>/dev/null || true' EXIT
+      svc_start() {
+        local p
+        p=$(free_port)
+        env KG_RECALL_PORT="$p" KG_RECALL_BUDGET=4 KG_BREAKER_COOLDOWN=300 "$@" \
+          ${kgPackage}/bin/kg-recall-service </dev/null >>"$TMPDIR/svc.log" 2>&1 &
+        svc_pids="$svc_pids $!"
+        for _ in $(seq 1 100); do
+          if curl -sf --max-time 1 "http://127.0.0.1:$p/health" >/dev/null 2>&1; then
+            svc_url="http://127.0.0.1:$p/recall"
+            return 0
+          fi
+          sleep 0.1
+        done
+        fail 'S: kg-recall-service never answered /health.' "$(cat "$TMPDIR/svc.log")"
+      }
+      # post JSON -> code, ms; body in hook_out; requests in req_log.
+      post() {
+        : > "$req_log"
+        local s e
+        s=$(date +%s%3N)
+        code=$(curl -s --max-time 30 -o "$hook_out" -w '%{http_code}' --data-binary "$1" "$svc_url" || true)
+        e=$(date +%s%3N)
+        ms=$((e - s))
+        echo "  kg-recall-service $1 -> HTTP $code in ''${ms}ms"
+      }
+
+      svc_start
+      rm -f "$breaker"
+      post '{"prompt":"hi"}'
+      if [ "$code" != 200 ] || [ -s "$hook_out" ]; then
+        fail "S0: a too-short prompt got HTTP $code; want 200 and an empty body."
+      fi
+      post "$prompt"
+      [ "$code" = 503 ] || fail "S1: a stalled recall got HTTP $code; want 503 (stderr, exit 1)."
+      [ "$ms" -le 6000 ] || fail "S1: the service took ''${ms}ms on a stalled recall; its budget is 4s."
+      grep -q 'did not finish inside the 4s budget' "$hook_out" || fail 'S1: the service did not report its budget cutting the recall off.'
+      [ "$(strikes)" -eq 1 ] || fail "S1: one service timeout left $(strikes) strike(s); want 1."
+      post "$prompt"
+      [ "$(strikes)" -ge 2 ] || fail 'S2: a second service timeout did not trip the breaker.'
+      post "$prompt"
+      if [ "$code" != 503 ] || ! grep -q 'recall paused' "$hook_out"; then
+        fail "S3: with the breaker open the service answered HTTP $code without the notice."
+      fi
+      [ "$ms" -le "$SKIP_CEILING_MS" ] || fail "S3: the service took ''${ms}ms with the breaker open."
+      [ "$(asked)" -eq 0 ] || fail 'S3: the service asked the backend with the breaker open.'
+
+      # S4. The shell hook really takes the service path when it answers:
+      #     "4s" in its message is the service's budget, not the hook's 6s.
+      rm -f "$breaker"
+      KG_RECALL_URL="$svc_url" run "$prompt_hook" "$prompt"
+      [ "$rc" -eq 1 ] || fail "S4: prompt hook via the service exited $rc; want 1."
+      grep -q 'inside the 4s budget' "$hook_err" || fail 'S4: the prompt hook did not take its answer from the service.'
+      [ "$ms" -le "$PROMPT_CEILING_MS" ] || fail "S4: prompt hook via the service took ''${ms}ms."
+
+      # S5. A missing model is a hard failure through the service too.
+      svc_start EMBED_MODEL=no-such-model
+      rm -f "$breaker"
+      post "$prompt"
+      if [ "$code" != 503 ] || ! grep -q 'ollama pull' "$hook_out"; then
+        fail "S5: a missing model got HTTP $code without the pull hint."
+      fi
+      [ "$(strikes)" -ge 2 ] || fail 'S5: a missing model did not trip the breaker at once through the service.'
 
       echo 'kg read hooks stay inside their budgets.'
       touch $out

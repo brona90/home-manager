@@ -26,6 +26,53 @@
     "cc-plugin-you-should-know@builtin" = true;
   };
 
+  # Plugin choices made on the WINDOWS side only, claimed there key by key so
+  # a rebuilt machine gets them back rather than depending on a hand edit.
+  # Both are `false', switched off there by hand on 2026-12-01. The WSL
+  # settings.json names neither (checked that day), so nothing is claimed
+  # there.
+  windowsOnlyPlugins = {
+    "cloudflare@cloudflare" = false;
+    "cowork-plugin-management@synced" = false;
+  };
+
+  # Skills the cloudflare-api MCP server publishes, switched off on Windows by
+  # hand on 2026-12-01 and claimed here so that choice survives a rebuilt
+  # machine. skillOverrides acts on MCP-server skills, not on plugin skills
+  # (the plugin is handled by windowsOnlyPlugins above), and the same skill is
+  # keyed under two prefixes -- `cloudflare-api:' and the plugin-registered
+  # `plugin_cloudflare_cloudflare-api:' -- so each name is claimed under both.
+  # A list rather than 48 literal lines, so adding a skill is one word.
+  cloudflareApiSkillsOff = [
+    "agents-sdk"
+    "artifacts"
+    "basin"
+    "cf-cli"
+    "cloudflare"
+    "cloudflare-app-bootstrap"
+    "cloudflare-email-service"
+    "cloudflare-one"
+    "cloudflare-one-migrations"
+    "durable-objects"
+    "flagship"
+    "frameworks-on-cloudflare"
+    "gateway-workers"
+    "k2"
+    "nextjs-on-cloudflare"
+    "sandbox-migrate-to-next"
+    "sandbox-next"
+    "sandbox-stable"
+    "turnstile-spin"
+    "web-perf"
+    "workers-best-practices"
+    "workers-development"
+    "workers-profiling"
+    "wrangler"
+  ];
+  windowsSkillOverrides = lib.listToAttrs (lib.concatMap (prefix:
+    map (skill: lib.nameValuePair "${prefix}:${skill}" "off") cloudflareApiSkillsOff)
+  ["cloudflare-api" "plugin_cloudflare_cloudflare-api"]);
+
   # WHY THIS GUARD EXISTS. A survey of this machine on 2026-08-29 found 371 loose
   # scripts sitting directly in /home/gfoster -- aud1.sh through aud15.sh,
   # brief-diag.sh, basecheck.sh -- and 303 of the 313 shell scripts among them
@@ -353,6 +400,41 @@
             cannot stat.
           '';
         };
+        windowsService = lib.mkOption {
+          type = lib.types.nullOr (lib.types.submodule {
+            options = {
+              url = lib.mkOption {
+                type = lib.types.str;
+                description = "Loopback URL the hook payload is POSTed to.";
+              };
+              connectTimeout = lib.mkOption {
+                type = lib.types.ints.positive;
+                default = 1;
+                description = "Seconds curl.exe waits for the connection before falling back.";
+              };
+              maxTime = lib.mkOption {
+                type = lib.types.ints.positive;
+                description = "Seconds curl.exe waits for the whole answer once connected.";
+              };
+              fallbackArgs = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [];
+                description = "Arguments appended to the windowsProfileBin fallback crossing.";
+              };
+            };
+          });
+          default = null;
+          description = ''
+            A resident WSL service the Windows caller asks FIRST, with curl.exe,
+            instead of crossing with wsl.exe -- which costs ~0.8s per call before
+            the hook has done anything. The service answers 200 (body is the
+            hook's stdout, exit 0) or 503 (body is its stderr, exit 1); when
+            nothing accepts the connection the wrapper crosses to
+            windowsProfileBin as usual, payload on stdin. Needs windowsProfileBin:
+            the fallback is the reason the service may be absent safely. See
+            hookViaServiceScript.
+          '';
+        };
       };
     });
 
@@ -512,13 +594,115 @@
   # resolves its gcroots directory from.
   windowsBinDir = "${config.xdg.stateHome}/home-manager/gcroots/current-home/home-path/bin";
 
+  # A hook with a windowsService goes through hookViaServiceScript, which is
+  # handed the crossing it would otherwise have run as its fallback argv. The
+  # crossing is spelled out on the command line rather than baked into the
+  # script so that the fragment -- what the windows-bridge guards read -- still
+  # names the binary through windowsBinDir.
   windowsHookEntries = commands:
-    map (c: {
+    map (c: let
+      bin = "${windowsBinDir}/${c.windowsProfileBin}";
+      s = c.windowsService;
+    in {
       type = "command";
-      command = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${windowsBinDir}/${c.windowsProfileBin}";
+      command =
+        if s == null
+        then "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${bin}"
+        else
+          "bash ~/${hookViaServiceTarget} "
+          + lib.escapeShellArgs (
+            [s.url (toString s.connectTimeout) (toString s.maxTime) "wsl.exe" "-d" wslDistro "--" bin]
+            ++ s.fallbackArgs
+          );
       inherit (c) timeout;
     })
     (lib.filter (c: c.windowsProfileBin != null) commands);
+
+  allHookCommands = cfg.sessionStartCommands ++ cfg.sessionEndCommands ++ cfg.userPromptSubmitCommands;
+
+  # The Windows-side half of windowsService: ask the WSL service with curl.exe,
+  # and cross with wsl.exe only if nothing answered.
+  #
+  # Installed as an OWNED bridge file and run with `bash <file>', like the
+  # statusline: the bridge writes mode 644 and a DrvFs exec bit is not a thing
+  # to depend on. Runs in Claude Code's Git Bash on Windows, so it may use
+  # nothing that is not there: bash, coreutils, and curl.exe -- the one in
+  # System32 that ships with Windows, or Git's own if that is missing.
+  #
+  # Why each branch is what it is:
+  #   200 / 503  the service ran the hook: print its stdout / stderr, exit 0 / 1.
+  #   other HTTP the service is broken but alive; say so, exit 1, and do NOT
+  #              also cross -- it answered, so WSL is up, and the time a
+  #              crossing would take is already partly spent.
+  #   no HTTP, never connected  nothing is listening (WSL down, unit stopped):
+  #              cross to the fallback with the payload on its stdin. From
+  #              Windows an unbound 127.0.0.1 port takes ~2s to be refused
+  #              (measured 2026-12-01), hence the short connectTimeout.
+  #   no HTTP, connected        accepted and then silent past maxTime: report,
+  #              exit 1. The hook's timeout cannot fit a crossing on top.
+  #
+  # FORKS ARE THE COST. Under Git Bash every fork is emulated and costs tens of
+  # milliseconds, and the first cut of this script -- `input=$(cat)', then
+  # `$(printf ... | curl ...)' -- spent ~0.6s of a ~1.0s hook on them while the
+  # service itself answered in 0.33s (measured 2026-12-01). So stdin is read
+  # with the `read' builtin, handed on with here-strings rather than pipes,
+  # and curl.exe is the only process started on the service path. A
+  # here-string appends one newline to the payload; it is one JSON document,
+  # for which that is nothing.
+  # checks/windows-bridge.nix (windows-bridge-hook-via-service-falls-back) runs
+  # this script, with stand-ins for curl.exe and wsl.exe, through every branch.
+  hookViaServiceTarget = ".claude/claude-hook-via-service.sh";
+  hookViaServiceScript = ''
+    # Generated by home-manager (modules/claude-code.nix, hookViaServiceScript).
+    # Edit it there: this file is rewritten on every switch.
+    #
+    # usage: bash claude-hook-via-service.sh URL CONNECT_S MAX_S FALLBACK [ARG...]
+    url=$1
+    connect=$2
+    max=$3
+    shift 3
+    IFS= read -r -d "" input || true
+
+    curl_bin=/c/Windows/System32/curl.exe
+    [ -x "$curl_bin" ] || curl_bin=curl.exe
+
+    curl_rc=0
+    resp=$("$curl_bin" -s --connect-timeout "$connect" --max-time "$max" \
+      -H 'Content-Type: application/json' --data-binary @- \
+      -w '\n%{http_code} %{time_connect}' "$url" <<<"$input") || curl_rc=$?
+    meta=''${resp##*$'\n'}
+    body=''${resp%$'\n'*}
+    [ "$meta" != "$resp" ] || body=""
+    code=''${meta%% *}
+    connected=''${meta#* }
+
+    case $code in
+      200)
+        printf '%s' "$body"
+        exit 0
+        ;;
+      503)
+        printf '%s' "$body" >&2
+        exit 1
+        ;;
+      000 | "") ;;
+      *)
+        body=''${body//$'\n'/ }
+        printf 'claude-kg: hook service %s answered HTTP %s: %s\n' "$url" "$code" "''${body:0:300}" >&2
+        exit 1
+        ;;
+    esac
+
+    # time_connect is 0.000000 until a connection completes.
+    if [ "$curl_rc" -eq 28 ] && [ -n "''${connected//[0.,]/}" ]; then
+      printf 'claude-kg: hook service %s accepted the connection but did not answer within %ss - nothing this turn.\n' \
+        "$url" "$max" >&2
+      exit 1
+    fi
+
+    export MSYS_NO_PATHCONV=1
+    exec "$@" <<<"$input"
+  '';
 
   # Environment for a CROSSED server, carried as argv rather than as the entry's
   # JSON `env'.
@@ -797,6 +981,11 @@
   #     merges objects recursively, so claiming one key leaves every plugin
   #     installed on that machine in place. Disabling a shared plugin from the
   #     Windows UI is reverted on the next switch, which is the point of sharing.
+  #   enabledPlugins.<each windowsOnlyPlugins key> -- the same mechanism for
+  #     choices that exist on Windows only (two plugins switched off there).
+  #   skillOverrides.<each windowsSkillOverrides key> -- named keys only, so a
+  #     skill switched off later from the UI is left alone; one switched back on
+  #     that this list names is reverted, which is the point of claiming it.
   #
   # NOT CLAIMED, each for a named writer rather than out of general caution.
   #   permissions -- Claude Code appends to permissions.allow every time a rule
@@ -812,7 +1001,10 @@
   #   autoMode.environment -- Claude Code generates it from the machine it is on,
   #     and it is correctly different there.
   #   env, model, tui, autoUpdatesChannel, autoCompactWindow and the remaining
-  #     preference keys -- written by the settings UI on that machine.
+  #     preference keys -- written by the settings UI on that machine. Not
+  #     skillOverrides as a whole (only the keys named above) and not
+  #     autoUpdates, which lives in .claude.json and is claimed there; see
+  #     claude-mcp below.
   #
   # Nothing is absent for a third reason any more. The one entry that used to be
   # -- hooks.PreToolUse / PostToolUse, "they simply do not work over there yet"
@@ -821,7 +1013,8 @@
   windowsSettings =
     {
       inherit (settings) attribution;
-      enabledPlugins = sharedPlugins;
+      enabledPlugins = sharedPlugins // windowsOnlyPlugins;
+      skillOverrides = windowsSkillOverrides;
 
       # Deliberately NOT the claude-powerline statusline rendered for the WSL
       # side. Its `block' and `weekly' segments read the usage ledger under
@@ -916,6 +1109,16 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    # A service with no crossing to fall back to would leave the Windows hook
+    # doing nothing whenever WSL is down, silently; and windowsHookEntries
+    # drops a null-bin hook before it would ever see the service.
+    assertions = [
+      {
+        assertion = lib.all (c: c.windowsService == null || c.windowsProfileBin != null) allHookCommands;
+        message = "my.claudeCode: a hook sets windowsService without windowsProfileBin; the service needs a crossing to fall back to.";
+      }
+    ];
+
     # One `my' block rather than four assignments to it: statix W20 refuses the
     # repeated key, and the pre-commit hook refuses the commit. Worth stating
     # because the three Windows entries below were added together and the lint
@@ -976,6 +1179,15 @@ in {
           text = builtins.readFile ./claude-statusline-windows.sh;
         };
 
+        # The curl.exe-first wrapper any windowsService hook is rendered
+        # through; see hookViaServiceScript. Same pairing rule as the
+        # statusline: present exactly when the fragment names it.
+        claude-hook-via-service = lib.mkIf (lib.any (c: c.windowsService != null) allHookCommands) {
+          target = hookViaServiceTarget;
+          mode = "own";
+          text = hookViaServiceScript;
+        };
+
         # The same sections, joined the same way, for the same reason -- and the
         # sharpest asymmetry of the lot, because C:\Users\<winuser>\.claude\CLAUDE.md
         # did not exist at all. The knowledge-graph hooks have been firing on the
@@ -1006,10 +1218,31 @@ in {
         # directory Claude Code has ever been opened in. `own' would replace all
         # eighty-odd top-level keys of it with this single one on the next
         # switch. The bridge merges `mcpServers' and leaves the rest as found.
+        #
+        # Two more keys are claimed here, both Windows-only and both set by
+        # hand there on 2026-12-01 before being moved into the flake:
+        #   mcpServers.cloudflare-api -- Cloudflare's hosted MCP server, an http
+        #     server reached by URL, so it bypasses windowsMcpServers' wsl.exe
+        #     crossing. No headers: it authenticates with OAuth, and its tokens
+        #     are Claude Code's own state, not this file's. Not added to WSL,
+        #     where nothing asked for it.
+        #   autoUpdates -- the native Windows install has to update itself; it
+        #     is not a store path. The WSL side's binary is pkgs.claude-code and
+        #     its .claude.json is left exactly as it was.
         claude-mcp = {
           target = ".claude.json";
           mode = "merge-json";
-          text = builtins.toJSON {mcpServers = windowsMcpServers;};
+          text = builtins.toJSON {
+            mcpServers =
+              windowsMcpServers
+              // {
+                cloudflare-api = {
+                  type = "http";
+                  url = "https://mcp.cloudflare.com/mcp";
+                };
+              };
+            autoUpdates = true;
+          };
         };
       };
     };
