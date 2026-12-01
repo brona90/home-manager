@@ -31,7 +31,7 @@ matrix:
     - config: youruser@x86_64-linux    # must match username@system in config.nix
       runner: ubuntu-latest
     - config: youruser@aarch64-darwin  # remove if you don't have a Darwin config
-      runner: macos-14
+      runner: macos-15  # macos-14 was retired by GitHub (jobs cancel with "configuration not supported")
 ```
 
 Also update the config names in the `check` job's dry-run step and the `eval-darwin` job's config list to match your `config.nix`. All of them are evaluated on an ubuntu runner; x86_64-darwin is build-less everywhere in CI, because GitHub has no hosted Intel macOS runners.
