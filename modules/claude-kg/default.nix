@@ -14,7 +14,10 @@
     inherit (cfg) dockerBin;
   };
 
-  # Shared preamble for BOTH read-side hooks.
+  # Preamble for the SESSION-START hook. It used to be shared with the prompt
+  # hook too; that one dropped it on 2026-12-01 (a round trip per prompt to
+  # learn what the recall's own error already says -- see kg_hook.py), and
+  # the classification below moved into kg_hook._classify for it.
   #
   # Why this exists. Recall needs two backends -- Qdrant for the vectors and
   # Ollama for the query embedding -- and until this was written the hooks
@@ -42,8 +45,9 @@
   # So: classify the embedder in probeTimeout seconds before spending anything,
   # and keep the three states that used to collapse into one distinct --
   # unreachable, up-but-missing-the-model, and a real error from recall itself.
-  # Sets: ollama_url, embed_model, embed_state (ok|unreachable|model-missing),
-  # embed_detail.
+  # Sets: ollama_url, embed_model, embed_detail, and embed_state:
+  # ok | unreachable | model-missing | starting (unreachable, but the ollama
+  # unit says it is still activating).
   #
   # Needs hookClock (below) first: the probe gets probeTimeout seconds or what
   # is left of the hook's budget, whichever is smaller.
@@ -68,6 +72,14 @@
     elif ! printf '%s' "$probe_out" \
       | jq -e --arg m "''${embed_model%%:*}" 'any(.models[]?.name; startswith($m))' >/dev/null 2>&1; then
       embed_state=model-missing
+    fi
+    # Not answering because it is still STARTING is not an outage. After a WSL
+    # boot the first session often beats Ollama to its port, and reporting
+    # that as "unreachable" paused recall for the whole cooldown after every
+    # boot. Best-effort: no systemctl or no user bus reads as "not starting".
+    if [ "$embed_state" = unreachable ] \
+      && [ "$(systemctl --user is-active ollama 2>/dev/null || true)" = activating ]; then
+      embed_state=starting
     fi
   '';
 
@@ -123,9 +135,14 @@
   # stamp, failure starts the clock again. That bounds a dead backend at one
   # budget per cooldown instead of one budget per prompt.
   #
-  # A HARD failure -- embedder unreachable or missing its model, Qdrant not
-  # answering, `kg recall' crashing -- is two strikes at once: nothing about
-  # the next prompt will be different. A TIMEOUT is one. Timeouts must count,
+  # A HARD failure -- embedder missing its model, Qdrant not answering, the
+  # recall crashing -- is two strikes at once: nothing about the next prompt
+  # will be different. A TIMEOUT is one, and so (since 2026-12-01) is an
+  # embedder that does not answer at all: after a WSL boot that is usually
+  # Ollama not having bound its port YET, and calling it a hard failure paused
+  # recall for the full cooldown after every boot. One whose unit is still
+  # `activating' is no strike at all. kg_hook.py applies the same rules and
+  # writes the same stamp file, for the resident service and the fallback. Timeouts must count,
   # because the 350 above were all "with the embedder answering", a backend up
   # and too slow, which is exactly what the probe cannot catch. But one slow
   # recall is not an outage: measured against the live backend on 2026-11-30,
@@ -186,6 +203,11 @@
         printf 'will retry next time'
       fi
     }
+  '';
+  # Separate because only the session-start hook clears the stamp itself: the
+  # prompt hook's successes happen inside kg_hook.py (service or fallback),
+  # which clears it there, and shellcheck refuses a function nothing calls.
+  breakerClear = ''
     breaker_clear() { rm -f "$breaker_file" 2>/dev/null || true; }
   '';
 
@@ -225,6 +247,7 @@
 
       ${hookClock cfg.sessionStartBudget}
       ${breaker}
+      ${breakerClear}
 
       printf '## Knowledge graph (claude-kg) is ACTIVE for this session\n'
       printf 'Before non-trivial work, call kg_recall on the task topic; when you learn a durable, reusable fact, persist it with kg_upsert_entity / kg_add_observations and link with kg_relate. Do not re-derive what the graph already knows.\n\n'
@@ -254,7 +277,14 @@
             "$ollama_url" "''${embed_detail:-no response}"
           printf 'Semantic recall and kg_recall/kg_search are unavailable this session; only exact lookups will work.\n'
           printf 'TELL THE USER this, in your first reply, and that the fix is: systemctl --user start ollama\n\n'
-          breaker_strike 2 "embedder unreachable at $ollama_url"
+          # ONE strike, like a timeout: an embedder that does not answer the
+          # probe may answer a second later (see embedProbe), so the next
+          # prompt tries again and only a second miss pauses recall.
+          breaker_strike 1 "embedder unreachable at $ollama_url"
+          ;;
+        starting)
+          printf 'NOTE: the knowledge-graph embedder at %s is still starting (the ollama unit is activating); recall will work once it is up. Nothing to fix.\n\n' \
+            "$ollama_url"
           ;;
         model-missing)
           printf 'DEGRADED: the embedder at %s is running but has no "%s" model, so nothing can be embedded.\n' \
@@ -366,6 +396,22 @@
   # UserPromptSubmit: recall on the actual prompt text and inject a compact digest, so
   # relevant prior memory is in context every turn regardless of tool-call behaviour.
   # Skips slash commands and very short prompts to limit noise/cost.
+  #
+  # The recall itself lives in kg_hook.py, ONE implementation with two callers:
+  # kg-recall-service (resident, below) and `kg prompt-hook' (a fresh process).
+  # This script is the cheap shell around them. It does the parts that must not
+  # cost a Python start -- the filters and an open breaker -- then asks the
+  # service, and runs `kg prompt-hook' itself only when the service does not
+  # answer. Measured from Windows: 2.0-2.3s through wsl.exe and a fresh Python,
+  # of which ~0.78s was the crossing and ~1-1.35s the import; the Windows hook
+  # now reaches the service with curl.exe and skips both (see windowsService on
+  # the hook entry below). WSL sessions save the import the same way here.
+  #
+  # `--direct' skips the service attempt. The Windows wrapper passes it: it has
+  # just failed to reach the same port, and inside WSL a connection to a port
+  # nobody listens on is not refused promptly -- it hangs until the connect
+  # timeout (measured 2026-12-01: the full 3s of a --connect-timeout 3) -- so
+  # asking again would only spend the fallback's budget.
   kgPromptRecallHook = pkgs.writeShellApplication {
     name = "kg-prompt-recall-hook";
     runtimeInputs = [pkg pkgs.jq pkgs.coreutils pkgs.curl];
@@ -399,56 +445,64 @@
         exit 1
       fi
 
-      ${embedProbe}
+      # 1. The resident service. 200 = its body is this hook's stdout, 503 =
+      #    its body is this hook's stderr line (it has already recorded any
+      #    strike); see kg_recall_service.py. Anything else -- nothing
+      #    listening, a wedged or crashed service -- falls through to running
+      #    the recall here, with whatever is left of the budget.
+      #    KG_RECALL_URL overrides the address; set empty, it skips the service
+      #    (checks/ollama.nix uses both).
+      recall_url="''${KG_RECALL_URL-http://127.0.0.1:${toString cfg.recallPort}/recall}"
+      if [ "''${1:-}" != "--direct" ] && [ -n "$recall_url" ]; then
+        svc_body="''${TMPDIR:-/tmp}/kg-prompt-recall-svc.$$"
+        svc_code="$(curl -s --connect-timeout 0.5 \
+          --max-time "$(cap_secs ${toString ((cfg.serviceBudget + 1) * 1000)})" \
+          -o "$svc_body" -w '%{http_code}' -H 'Content-Type: application/json' \
+          --data-binary @- "$recall_url" <<<"$input")" || true
+        case "$svc_code" in
+          200)
+            cat "$svc_body"
+            rm -f "$svc_body"
+            exit 0
+            ;;
+          503)
+            cat "$svc_body" >&2
+            rm -f "$svc_body"
+            exit 1
+            ;;
+        esac
+        rm -f "$svc_body"
+      fi
 
-      case "$embed_state" in
-        unreachable)
-          printf 'claude-kg: embedder UNREACHABLE at %s (probed for %ss) - no knowledge-graph recall for %ss. Fix: systemctl --user start ollama. [%s]\n' \
-            "$ollama_url" "$probe_secs" "$breaker_cooldown" "''${embed_detail:-no response}" >&2
-          breaker_strike 2 "embedder unreachable at $ollama_url"
+      # 2. The same recall in a fresh process. kg_hook reports and records its
+      #    own outcome and exits 0 or 1; it is handed the deadline 300ms early
+      #    so that it, not `timeout', normally says "did not finish". The
+      #    `timeout' is the backstop for a Python that cannot even get that
+      #    far (a cold import on a loaded box), and `-k 1' SIGKILLs one that
+      #    ignores SIGTERM (exit 137) a second later.
+      #
+      #    Exit code read from the command itself, never from the tail of a
+      #    pipeline, and stderr left alone: it is the only evidence of why.
+      recall_rc=0
+      recall_secs="$(cap_secs $(( hook_budget * 1000 )))"
+      timeout -k 1 "$recall_secs" \
+        kg prompt-hook "$(( hook_deadline - 300 ))" "$hook_budget" "$breaker_cooldown" <<<"$input" \
+        || recall_rc=$?
+      case "$recall_rc" in
+        0 | 1) exit "$recall_rc" ;;
+        124 | 137)
+          printf 'claude-kg: recall did not finish inside the %ss budget - no recall this turn, %s.\n' \
+            "$hook_budget" "$(breaker_consequence 1)" >&2
+          breaker_strike 1 "recall exceeded the ''${hook_budget}s budget"
           exit 1
           ;;
-        model-missing)
-          printf 'claude-kg: embedder at %s is up but has no "%s" model - no recall for %ss. Fix: ollama pull %s\n' \
-            "$ollama_url" "$embed_model" "$breaker_cooldown" "$embed_model" >&2
-          breaker_strike 2 "embedder has no $embed_model model"
+        *)
+          printf 'claude-kg: recall FAILED (kg prompt-hook exited %s) - no recall for %ss.\n' \
+            "$recall_rc" "$breaker_cooldown" >&2
+          breaker_strike 2 "kg prompt-hook exited $recall_rc"
           exit 1
           ;;
       esac
-
-      # Bounded, and the exit code is read from the command itself rather than
-      # from the tail of a pipeline. `timeout` caps the case the probe cannot
-      # catch: an embedder that accepts the connection and then stalls. It is
-      # given whatever the probe left of the budget, and `-k 1' SIGKILLs a
-      # recall that ignores SIGTERM (exit 137) a second later.
-      recall_rc=0
-      recall_secs="$(cap_secs $(( hook_budget * 1000 )))"
-      recall_err="''${TMPDIR:-/tmp}/kg-prompt-recall-err.$$"
-      recall_raw="$(timeout -k 1 "$recall_secs" \
-        kg recall "$prompt" 5 1 2>"$recall_err")" || recall_rc=$?
-      if [ "$recall_rc" -ne 0 ]; then
-        if [ "$recall_rc" -eq 124 ] || [ "$recall_rc" -eq 137 ]; then
-          printf 'claude-kg: recall did not finish inside the %ss budget, with the embedder answering - no recall this turn, %s.\n' \
-            "$hook_budget" "$(breaker_consequence 1)" >&2
-          breaker_strike 1 "recall exceeded the ''${hook_budget}s budget with the embedder answering"
-        else
-          printf 'claude-kg: recall FAILED (kg recall exited %s) - no recall for %ss: %s\n' \
-            "$recall_rc" "$breaker_cooldown" "$(head -c 300 "$recall_err" | tr '\n' ' ')" >&2
-          breaker_strike 2 "kg recall exited $recall_rc"
-        fi
-        rm -f "$recall_err"
-        exit 1
-      fi
-      rm -f "$recall_err"
-      breaker_clear
-
-      digest="$(printf '%s' "$recall_raw" \
-        | jq -r '[.seeds[]? | "- " + .name + ": " + ((.observations[0].text // "") | .[0:200])] | .[0:4] | join("\n")' 2>/dev/null || true)"
-      # The one state that is legitimately silent: both backends answered and
-      # the graph simply holds nothing relevant to this prompt. Distinct from
-      # every branch above, all of which now say something.
-      if [ -z "$digest" ]; then exit 0; fi
-      printf '<knowledge-graph recall: prior memory relevant to this prompt>\n%s\n</knowledge-graph>\n' "$digest"
     '';
   };
 
@@ -517,6 +571,15 @@ in {
       readOnly = true;
       default = kgSessionStartHook;
       description = "The built kg-session-start-hook, exposed for the flake checks.";
+    };
+    # Same, for the package itself: checks/ollama.nix runs the installed
+    # kg-recall-service against the stalling backend.
+    package = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      readOnly = true;
+      default = pkg;
+      description = "The built claude-kg package, exposed for the flake checks.";
     };
     # Pinned by digest, not `:latest`. With a floating tag the version that
     # runs is whatever the daemon last pulled, so two machines (or one machine
@@ -603,6 +666,26 @@ in {
         counts and the repo recall. Somewhat above promptBudget because it runs
         once per session and does one more round trip; resume and fork use
         only the probe, so in practice they finish in well under a second.
+      '';
+    };
+    recallPort = lib.mkOption {
+      type = lib.types.port;
+      default = 7717;
+      description = ''
+        Loopback port kg-recall-service listens on (127.0.0.1 only). Clear of
+        Qdrant's 6333/6334, Ollama's 11434, and the 3700-3800 range ScottApp's
+        e2e workers take. Windows reaches it at the same address through WSL's
+        mirrored networking.
+      '';
+    };
+    serviceBudget = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 4;
+      description = ''
+        Seconds kg-recall-service gives one recall before answering "did not
+        finish". Below promptBudget because the service pays neither the
+        Python start nor the wsl.exe crossing, and the Windows caller waits
+        this plus 1s before falling back; warm, a recall takes well under 1s.
       '';
     };
     breakerCooldown = lib.mkOption {
@@ -700,6 +783,16 @@ in {
         {
           command = "${kgPromptRecallHook}/bin/kg-prompt-recall-hook";
           windowsProfileBin = "kg-prompt-recall-hook";
+          # Windows asks kg-recall-service directly with curl.exe, and crosses
+          # with wsl.exe only when nothing answers -- `--direct' because the
+          # crossing has just failed to reach that very port. Worst case is
+          # the fallback: 1s connect + ~0.8s crossing + promptBudget + 1s kill
+          # grace, inside the timeout below.
+          windowsService = {
+            url = "http://127.0.0.1:${toString cfg.recallPort}/recall";
+            maxTime = cfg.serviceBudget + 1;
+            fallbackArgs = ["--direct"];
+          };
           timeout = cfg.promptBudget + 4;
         }
       ];
@@ -715,68 +808,97 @@ in {
     # non-Linux host. Gate them so the module's cross-platform parts (the kg
     # CLI + MCP registration above) still work if it's ever enabled on a Mac.
     systemd.user = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
-      services.qdrant = {
-        Unit = {
-          Description = "Qdrant vector DB for claude-kg";
-          After = ["network-online.target"];
+      # One `services' set: statix (W20) refuses a third `services.<x>' key.
+      services = {
+        qdrant = {
+          Unit = {
+            Description = "Qdrant vector DB for claude-kg";
+            After = ["network-online.target"];
+          };
+          Service = {
+            Type = "exec";
+            # The network step is NOT `-`-prefixed: if it cannot be created the
+            # start must fail rather than proceed (lib/docker-network.nix).
+            ExecStartPre = [
+              "-${cfg.dockerBin} rm -f claude-kg-qdrant"
+              "${dockerNet.ensure}/bin/docker-ensure-network-${dockerNet.name}"
+            ];
+            # Loopback only. Qdrant has NO authentication: a bare `-p 6333:6333`
+            # publishes on 0.0.0.0 and [::], which -- with WSL mirrored
+            # networking -- is the Windows host's LAN interface too, so anyone on
+            # the network could read or delete the whole graph. Every legitimate
+            # client is local: kg-server and the hooks in WSL (the Windows half
+            # reaches them through wsl.exe), and cloudflared, which runs in WSL
+            # and proxies qdrant.fosterthecode.com to 127.0.0.1:6333 behind
+            # Cloudflare Access.
+            #
+            # IPv4 loopback alone is enough: in this distro `localhost` resolves
+            # to 127.0.0.1 only (getent ahosts, 2026-11-23). Under mirrored
+            # networking a 127.0.0.1-only WSL listener is still reachable from
+            # Windows at 127.0.0.1 and at localhost (measured the same day).
+            #
+            # checks/service-binds.nix fails the build on any non-loopback
+            # publish here.
+            ExecStart = ''
+              ${cfg.dockerBin} run --rm --name claude-kg-qdrant \
+                --network ${dockerNet.name} \
+                -p 127.0.0.1:6333:6333 -p 127.0.0.1:6334:6334 \
+                -v ${dataDir}/qdrant:/qdrant/storage \
+                -v ${dataDir}/snapshots:/qdrant/snapshots \
+                -e QDRANT__TELEMETRY_DISABLED=true \
+                ${cfg.image}
+            '';
+            ExecStop = "${cfg.dockerBin} stop claude-kg-qdrant";
+            Restart = "on-failure";
+            RestartSec = 5;
+          };
+          Install.WantedBy = ["default.target"];
         };
-        Service = {
-          Type = "exec";
-          # The network step is NOT `-`-prefixed: if it cannot be created the
-          # start must fail rather than proceed (lib/docker-network.nix).
-          ExecStartPre = [
-            "-${cfg.dockerBin} rm -f claude-kg-qdrant"
-            "${dockerNet.ensure}/bin/docker-ensure-network-${dockerNet.name}"
-          ];
-          # Loopback only. Qdrant has NO authentication: a bare `-p 6333:6333`
-          # publishes on 0.0.0.0 and [::], which -- with WSL mirrored
-          # networking -- is the Windows host's LAN interface too, so anyone on
-          # the network could read or delete the whole graph. Every legitimate
-          # client is local: kg-server and the hooks in WSL (the Windows half
-          # reaches them through wsl.exe), and cloudflared, which runs in WSL
-          # and proxies qdrant.fosterthecode.com to 127.0.0.1:6333 behind
-          # Cloudflare Access.
-          #
-          # IPv4 loopback alone is enough: in this distro `localhost` resolves
-          # to 127.0.0.1 only (getent ahosts, 2026-11-23). Under mirrored
-          # networking a 127.0.0.1-only WSL listener is still reachable from
-          # Windows at 127.0.0.1 and at localhost (measured the same day).
-          #
-          # checks/service-binds.nix fails the build on any non-loopback
-          # publish here.
-          ExecStart = ''
-            ${cfg.dockerBin} run --rm --name claude-kg-qdrant \
-              --network ${dockerNet.name} \
-              -p 127.0.0.1:6333:6333 -p 127.0.0.1:6334:6334 \
-              -v ${dataDir}/qdrant:/qdrant/storage \
-              -v ${dataDir}/snapshots:/qdrant/snapshots \
-              -e QDRANT__TELEMETRY_DISABLED=true \
-              ${cfg.image}
-          '';
-          ExecStop = "${cfg.dockerBin} stop claude-kg-qdrant";
-          Restart = "on-failure";
-          RestartSec = 5;
-        };
-        Install.WantedBy = ["default.target"];
-      };
 
-      # Daily snapshot of all collections (replaces the old crontab entry).
-      services.kg-snapshot = {
-        Unit.Description = "claude-kg Qdrant snapshot + prune";
-        # keep-old, for the reason set out on bench-refresh in
-        # modules/bench-refresh.nix: sd-switch restarts an ACTIVE oneshot whose
-        # unit changed and then waits on it against a 120s --timeout, and a
-        # timeout aborts the rest of activation. This one is not always short.
-        # Measured from its journal: 2026-11-17 through 11-23 every run took
-        # 6m45s (03:17:50 -> 03:24:35/36); from 11-24 on, 9-22s. A switch inside
-        # a 6m45s run fails activation AND kills a snapshot half written;
-        # keep-old lets it finish and the next night's run uses the new unit.
-        # Enforced by checks/switch-safety.nix.
-        Unit."X-SwitchMethod" = "keep-old";
-        Service = {
-          Type = "oneshot";
-          Environment = "CLAUDE_KG_DATA_DIR=${dataDir}";
-          ExecStart = "${pkg}/bin/kg-snapshot";
+        # The resident recall behind both UserPromptSubmit hooks; see
+        # kg_recall_service.py for the protocol and kgPromptRecallHook for the
+        # fallback when it is down. No ordering on qdrant/ollama: it reports a
+        # backend that is not up (or an ollama still activating) per request,
+        # exactly as the fallback would, and must not wait out Ollama's long
+        # boot-time activation before it can say so. Restarted on a switch that
+        # changes it (sd-switch's default), which costs one prompt the fallback.
+        kg-recall = {
+          Unit.Description = "claude-kg resident UserPromptSubmit recall (127.0.0.1:${toString cfg.recallPort})";
+          Service = {
+            Type = "exec";
+            ExecStart = "${pkg}/bin/kg-recall-service";
+            Environment = [
+              "KG_RECALL_PORT=${toString cfg.recallPort}"
+              "KG_RECALL_BUDGET=${toString cfg.serviceBudget}"
+              "KG_BREAKER_COOLDOWN=${toString cfg.breakerCooldown}"
+              "OLLAMA_URL=${cfg.ollamaUrl}"
+              "QDRANT_URL=${cfg.qdrantUrl}"
+              "EMBED_MODEL=${cfg.embedModel}"
+            ];
+            Restart = "on-failure";
+            RestartSec = 2;
+          };
+          Install.WantedBy = ["default.target"];
+        };
+
+        # Daily snapshot of all collections (replaces the old crontab entry).
+        kg-snapshot = {
+          Unit.Description = "claude-kg Qdrant snapshot + prune";
+          # keep-old, for the reason set out on bench-refresh in
+          # modules/bench-refresh.nix: sd-switch restarts an ACTIVE oneshot whose
+          # unit changed and then waits on it against a 120s --timeout, and a
+          # timeout aborts the rest of activation. This one is not always short.
+          # Measured from its journal: 2026-11-17 through 11-23 every run took
+          # 6m45s (03:17:50 -> 03:24:35/36); from 11-24 on, 9-22s. A switch inside
+          # a 6m45s run fails activation AND kills a snapshot half written;
+          # keep-old lets it finish and the next night's run uses the new unit.
+          # Enforced by checks/switch-safety.nix.
+          Unit."X-SwitchMethod" = "keep-old";
+          Service = {
+            Type = "oneshot";
+            Environment = "CLAUDE_KG_DATA_DIR=${dataDir}";
+            ExecStart = "${pkg}/bin/kg-snapshot";
+          };
         };
       };
       timers.kg-snapshot = {

@@ -80,6 +80,9 @@
 #                       the second one never. A merged file is exactly where a
 #                       store path is unsurvivable, so the guard has to follow
 #                       the mode, not a list somebody remembers to extend.
+#   hookViaServiceText -- the text of the claude-hook-via-service.sh bridge
+#                       file (empty if none is declared), for
+#                       windows-bridge-hook-via-service-falls-back.
 #   winProfileBins   -- every non-null windowsProfileBin the configuration
 #                       declares, from BOTH the contributed hook commands and
 #                       my.claudeCode.mcpServers, as a flat list of names.
@@ -92,6 +95,7 @@
   homePackages,
   winMergedFiles,
   winProfileBins,
+  hookViaServiceText,
 }: {
   windows-bridge-attribution =
     pkgs.runCommand "windows-bridge-attribution" {
@@ -367,7 +371,7 @@
         event=''${want%%:*}
         bin=''${want##*:}
         jq -e --arg e "$event" --arg b "$bin" \
-          '[.hooks[$e][]?.hooks[]?.command] | any(endswith("/" + $b))' \
+          '[.hooks[$e][]?.hooks[]?.command] | any(test("/" + $b + "( |$)"))' \
           "$settingsPath" > /dev/null \
           || { echo "GUARD: the Windows settings.json fragment runs no $bin on $event."; \
                echo '       Those three hooks lived only in the Windows file, by hand, until'; \
@@ -375,6 +379,174 @@
                echo '       runs the knowledge graph on the WSL side only, and says nothing.'; \
                exit 1; }
       done
+
+      # The prompt hook asks kg-recall-service with curl.exe first and keeps
+      # the wsl.exe crossing as its fallback (2026-12-01). Both halves must be
+      # on the command line: without the wrapper every prompt pays the ~0.8s
+      # crossing and a fresh Python again; without the crossing a Windows
+      # prompt gets no recall at all whenever the service is not up. The
+      # wrapper's behaviour is windows-bridge-hook-via-service-falls-back.
+      jq -e '[.hooks.UserPromptSubmit[]?.hooks[]?.command
+              | select(test("/kg-prompt-recall-hook( |$)"))]
+             | any(startswith("bash ~/.claude/claude-hook-via-service.sh ")
+                   and test(" wsl[.]exe -d [^ ]+ -- [^ ]*/home-manager/gcroots/current-home/home-path/bin/kg-prompt-recall-hook( |$)"))' \
+        "$settingsPath" > /dev/null \
+        || { echo 'GUARD: the Windows UserPromptSubmit kg hook is not "curl.exe to kg-recall-service,'; \
+             echo '       falling back to wsl.exe ... kg-prompt-recall-hook". It must name both the'; \
+             echo '       claude-hook-via-service.sh wrapper and the crossing it falls back to.'; \
+             exit 1; }
+      touch $out
+    '';
+
+  # The Windows prompt hook's wrapper does what its command line promises.
+  #
+  # windows-bridge-claude-kg-hooks reads the command; this RUNS it -- the exact
+  # string from the fragment, through bash, with the wrapper as the bridge
+  # writes it into ~/.claude -- against a stand-in service, with curl.exe the
+  # real curl and wsl.exe a recorder. Each branch of hookViaServiceScript
+  # (modules/claude-code.nix) is a case: what is printed where, the exit code,
+  # whether it crossed, and that a crossing receives the payload on stdin byte
+  # for byte (a fallback that dropped stdin would run the hook on nothing, exit
+  # 0, and look exactly like "nothing relevant").
+  #
+  # MUTATION MATRIX, 2026-12-01. One anchor per mutant in a pristine copy of
+  # modules/claude-code.nix or modules/claude-kg/default.nix, the named guard
+  # built alone, exit code read, file restored and sha256 compared (all
+  # matched). Control: this guard and windows-bridge-claude-kg-hooks PASS (0).
+  #
+  #   MUTANT                                     CAUGHT BY
+  #   kg hook loses windowsService               claude-kg-hooks (1), this (1)
+  #   command loses the wsl.exe fallback         claude-kg-hooks (1)
+  #   wrapper never falls back                   this: down, no crossing (1)
+  #   fallback drops stdin (</dev/null)          this: payload not intact (1)
+  #   wrapper crosses on 503                     this: 503 exited 0 (1)
+  #   MSYS_NO_PATHCONV not exported              this: env unset (1)
+  #   crosses after accepted-then-silent         this: hang exited 0 (1)
+  windows-bridge-hook-via-service-falls-back =
+    pkgs.runCommand "windows-bridge-hook-via-service-falls-back" {
+      nativeBuildInputs = [pkgs.jq pkgs.curl pkgs.python3 pkgs.bash pkgs.coreutils pkgs.diffutils];
+      settings = winSettingsText;
+      wrapper = hookViaServiceText;
+      passAsFile = ["settings" "wrapper"];
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      cmd=$(jq -r '[.hooks.UserPromptSubmit[]?.hooks[]?.command | select(test("/kg-prompt-recall-hook( |$)"))][0] // ""' "$settingsPath")
+      [ -n "$cmd" ] || fail 'the Windows fragment has no UserPromptSubmit kg-prompt-recall-hook command.'
+      [ -s "$wrapperPath" ] || fail 'no claude-hook-via-service.sh bridge file is declared for the command to run.'
+      url=$(printf '%s' "$cmd" | grep -oE 'http://127[.]0[.]0[.]1:[0-9]+/[a-z]+' | head -1 || true)
+      [ -n "$url" ] || fail "the command names no loopback service URL: $cmd"
+      port=''${url#http://127.0.0.1:}
+      port=''${port%%/*}
+
+      export HOME="$TMPDIR/winhome"
+      mkdir -p "$HOME/.claude" stub
+      cp "$wrapperPath" "$HOME/.claude/claude-hook-via-service.sh"
+      ln -s "$(command -v curl)" stub/curl.exe
+      cat > stub/wsl.exe <<'SH'
+      #!/bin/sh
+      printf '%s\n' "$@" > "$TMPDIR/wsl.argv"
+      printf '%s' "''${MSYS_NO_PATHCONV:-unset}" > "$TMPDIR/wsl.env"
+      cat > "$TMPDIR/wsl.stdin"
+      echo 'FALLBACK OUT'
+      SH
+      chmod +x stub/wsl.exe
+      export PATH="$PWD/stub:$PATH"
+
+      cat > svc.py <<'PY'
+      import http.server, sys, time
+      MODE, BODY = sys.argv[2], sys.argv[3]
+      class H(http.server.BaseHTTPRequestHandler):
+          def log_message(self, *a): pass
+          def do_POST(self):
+              raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+              open(BODY, "wb").write(raw)
+              mode = open(MODE).read().strip()
+              if mode == "hang":
+                  time.sleep(60)
+                  return
+              code = int(mode)
+              out = {200: b"OUT-200\n", 503: b"ERR-503\n"}.get(code, b"broken\n")
+              self.send_response(code)
+              self.send_header("Content-Length", str(len(out)))
+              self.end_headers()
+              self.wfile.write(out)
+      s = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
+      s.daemon_threads = True
+      s.serve_forever()
+      PY
+      echo 200 > mode
+      python3 svc.py "$port" mode "$TMPDIR/svc.body" </dev/null >svc.log 2>&1 &
+      svc=$!
+      trap 'kill $svc 2>/dev/null || true' EXIT
+      up=0
+      for _ in $(seq 1 100); do
+        if curl -s -o /dev/null --max-time 1 -X POST "$url" -d '{}'; then up=1; break; fi
+        sleep 0.1
+      done
+      [ "$up" -eq 1 ] || fail 'the stand-in service never came up.' "$(cat svc.log)"
+
+      payload='{"prompt":"what about C:\\Users\\x -- ünïcode \"q\"","session_id":"s"}'
+      # Plus the one newline the wrapper's here-strings append (it reads and
+      # forwards stdin without forking; see hookViaServiceScript). Nothing
+      # else may differ.
+      printf '%s\n' "$payload" > want.stdin
+      # hook NAME -> rc, ms; stdout in o, stderr in e; crossing in wsl.*
+      hook() {
+        rm -f "$TMPDIR"/wsl.* "$TMPDIR/svc.body" o e
+        local s
+        s=$(date +%s%3N)
+        rc=0
+        printf '%s' "$payload" | bash -c "$cmd" >o 2>e || rc=$?
+        ms=$(( $(date +%s%3N) - s ))
+        echo "  $1: rc=$rc in ''${ms}ms"
+      }
+
+      echo 200 > mode
+      hook 'service 200'
+      [ "$rc" -eq 0 ] || fail "200: exited $rc; want 0." "$(cat e)"
+      printf 'OUT-200\n' > want.out
+      cmp -s want.out o || fail '200: stdout is not the service body byte for byte.' "$(cat o)"
+      [ ! -e "$TMPDIR/wsl.argv" ] || fail '200: crossed to wsl.exe although the service answered.'
+      cmp -s want.stdin "$TMPDIR/svc.body" || fail '200: the service did not receive the payload intact.'
+
+      echo 503 > mode
+      hook 'service 503'
+      [ "$rc" -eq 1 ] || fail "503: exited $rc; want 1 (reported, never 2)."
+      if [ "$(cat e)" != 'ERR-503' ] || [ -s o ]; then
+        fail '503: the body must go to stderr and nothing to stdout.'
+      fi
+      [ ! -e "$TMPDIR/wsl.argv" ] || fail '503: crossed to wsl.exe although the service had answered.'
+
+      echo 500 > mode
+      hook 'service 500'
+      if [ "$rc" -ne 1 ] || ! grep -q 'HTTP 500' e; then
+        fail "500: exited $rc without naming the status." "$(cat e)"
+      fi
+      [ ! -e "$TMPDIR/wsl.argv" ] || fail '500: crossed to wsl.exe although the service had answered.'
+
+      echo hang > mode
+      hook 'service accepts, never answers'
+      [ "$rc" -eq 1 ] || fail "hang: exited $rc; want 1."
+      [ ! -e "$TMPDIR/wsl.argv" ] || fail 'hang: crossed after the service accepted; the hook timeout has no room for it.'
+      [ "$ms" -le 9000 ] || fail "hang: took ''${ms}ms; curl's --max-time must bound it."
+
+      kill $svc 2>/dev/null || true
+      wait $svc 2>/dev/null || true
+      hook 'nothing listening'
+      [ -e "$TMPDIR/wsl.argv" ] || fail 'down: did NOT cross to wsl.exe with nothing listening.' \
+        'A Windows prompt would get no recall whenever the service is not up.'
+      cmp -s want.stdin "$TMPDIR/wsl.stdin" || fail 'down: the crossing did not receive the payload on stdin intact.' \
+        "got: $(cat "$TMPDIR/wsl.stdin")"
+      if [ "$rc" -ne 0 ] || [ "$(cat o)" != 'FALLBACK OUT' ]; then
+        fail "down: the crossing's stdout and exit code were not passed through (rc=$rc)."
+      fi
+      if ! grep -qx -- '--' "$TMPDIR/wsl.argv" || ! grep -q '/kg-prompt-recall-hook$' "$TMPDIR/wsl.argv"; then
+        fail 'down: wsl.exe was not given the crossing from the command line.' "$(cat "$TMPDIR/wsl.argv")"
+      fi
+      [ "$(cat "$TMPDIR/wsl.env")" = 1 ] || fail 'down: MSYS_NO_PATHCONV was not set for wsl.exe; Git Bash would mangle the /home path.'
+      [ "$ms" -le 4000 ] || fail "down: took ''${ms}ms before crossing; the connect timeout must keep this short."
+
       touch $out
     '';
 

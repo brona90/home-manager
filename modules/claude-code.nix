@@ -353,6 +353,41 @@
             cannot stat.
           '';
         };
+        windowsService = lib.mkOption {
+          type = lib.types.nullOr (lib.types.submodule {
+            options = {
+              url = lib.mkOption {
+                type = lib.types.str;
+                description = "Loopback URL the hook payload is POSTed to.";
+              };
+              connectTimeout = lib.mkOption {
+                type = lib.types.ints.positive;
+                default = 1;
+                description = "Seconds curl.exe waits for the connection before falling back.";
+              };
+              maxTime = lib.mkOption {
+                type = lib.types.ints.positive;
+                description = "Seconds curl.exe waits for the whole answer once connected.";
+              };
+              fallbackArgs = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [];
+                description = "Arguments appended to the windowsProfileBin fallback crossing.";
+              };
+            };
+          });
+          default = null;
+          description = ''
+            A resident WSL service the Windows caller asks FIRST, with curl.exe,
+            instead of crossing with wsl.exe -- which costs ~0.8s per call before
+            the hook has done anything. The service answers 200 (body is the
+            hook's stdout, exit 0) or 503 (body is its stderr, exit 1); when
+            nothing accepts the connection the wrapper crosses to
+            windowsProfileBin as usual, payload on stdin. Needs windowsProfileBin:
+            the fallback is the reason the service may be absent safely. See
+            hookViaServiceScript.
+          '';
+        };
       };
     });
 
@@ -512,13 +547,115 @@
   # resolves its gcroots directory from.
   windowsBinDir = "${config.xdg.stateHome}/home-manager/gcroots/current-home/home-path/bin";
 
+  # A hook with a windowsService goes through hookViaServiceScript, which is
+  # handed the crossing it would otherwise have run as its fallback argv. The
+  # crossing is spelled out on the command line rather than baked into the
+  # script so that the fragment -- what the windows-bridge guards read -- still
+  # names the binary through windowsBinDir.
   windowsHookEntries = commands:
-    map (c: {
+    map (c: let
+      bin = "${windowsBinDir}/${c.windowsProfileBin}";
+      s = c.windowsService;
+    in {
       type = "command";
-      command = "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${windowsBinDir}/${c.windowsProfileBin}";
+      command =
+        if s == null
+        then "MSYS_NO_PATHCONV=1 wsl.exe -d ${wslDistro} -- ${bin}"
+        else
+          "bash ~/${hookViaServiceTarget} "
+          + lib.escapeShellArgs (
+            [s.url (toString s.connectTimeout) (toString s.maxTime) "wsl.exe" "-d" wslDistro "--" bin]
+            ++ s.fallbackArgs
+          );
       inherit (c) timeout;
     })
     (lib.filter (c: c.windowsProfileBin != null) commands);
+
+  allHookCommands = cfg.sessionStartCommands ++ cfg.sessionEndCommands ++ cfg.userPromptSubmitCommands;
+
+  # The Windows-side half of windowsService: ask the WSL service with curl.exe,
+  # and cross with wsl.exe only if nothing answered.
+  #
+  # Installed as an OWNED bridge file and run with `bash <file>', like the
+  # statusline: the bridge writes mode 644 and a DrvFs exec bit is not a thing
+  # to depend on. Runs in Claude Code's Git Bash on Windows, so it may use
+  # nothing that is not there: bash, coreutils, and curl.exe -- the one in
+  # System32 that ships with Windows, or Git's own if that is missing.
+  #
+  # Why each branch is what it is:
+  #   200 / 503  the service ran the hook: print its stdout / stderr, exit 0 / 1.
+  #   other HTTP the service is broken but alive; say so, exit 1, and do NOT
+  #              also cross -- it answered, so WSL is up, and the time a
+  #              crossing would take is already partly spent.
+  #   no HTTP, never connected  nothing is listening (WSL down, unit stopped):
+  #              cross to the fallback with the payload on its stdin. From
+  #              Windows an unbound 127.0.0.1 port takes ~2s to be refused
+  #              (measured 2026-12-01), hence the short connectTimeout.
+  #   no HTTP, connected        accepted and then silent past maxTime: report,
+  #              exit 1. The hook's timeout cannot fit a crossing on top.
+  #
+  # FORKS ARE THE COST. Under Git Bash every fork is emulated and costs tens of
+  # milliseconds, and the first cut of this script -- `input=$(cat)', then
+  # `$(printf ... | curl ...)' -- spent ~0.6s of a ~1.0s hook on them while the
+  # service itself answered in 0.33s (measured 2026-12-01). So stdin is read
+  # with the `read' builtin, handed on with here-strings rather than pipes,
+  # and curl.exe is the only process started on the service path. A
+  # here-string appends one newline to the payload; it is one JSON document,
+  # for which that is nothing.
+  # checks/windows-bridge.nix (windows-bridge-hook-via-service-falls-back) runs
+  # this script, with stand-ins for curl.exe and wsl.exe, through every branch.
+  hookViaServiceTarget = ".claude/claude-hook-via-service.sh";
+  hookViaServiceScript = ''
+    # Generated by home-manager (modules/claude-code.nix, hookViaServiceScript).
+    # Edit it there: this file is rewritten on every switch.
+    #
+    # usage: bash claude-hook-via-service.sh URL CONNECT_S MAX_S FALLBACK [ARG...]
+    url=$1
+    connect=$2
+    max=$3
+    shift 3
+    IFS= read -r -d "" input || true
+
+    curl_bin=/c/Windows/System32/curl.exe
+    [ -x "$curl_bin" ] || curl_bin=curl.exe
+
+    curl_rc=0
+    resp=$("$curl_bin" -s --connect-timeout "$connect" --max-time "$max" \
+      -H 'Content-Type: application/json' --data-binary @- \
+      -w '\n%{http_code} %{time_connect}' "$url" <<<"$input") || curl_rc=$?
+    meta=''${resp##*$'\n'}
+    body=''${resp%$'\n'*}
+    [ "$meta" != "$resp" ] || body=""
+    code=''${meta%% *}
+    connected=''${meta#* }
+
+    case $code in
+      200)
+        printf '%s' "$body"
+        exit 0
+        ;;
+      503)
+        printf '%s' "$body" >&2
+        exit 1
+        ;;
+      000 | "") ;;
+      *)
+        body=''${body//$'\n'/ }
+        printf 'claude-kg: hook service %s answered HTTP %s: %s\n' "$url" "$code" "''${body:0:300}" >&2
+        exit 1
+        ;;
+    esac
+
+    # time_connect is 0.000000 until a connection completes.
+    if [ "$curl_rc" -eq 28 ] && [ -n "''${connected//[0.,]/}" ]; then
+      printf 'claude-kg: hook service %s accepted the connection but did not answer within %ss - nothing this turn.\n' \
+        "$url" "$max" >&2
+      exit 1
+    fi
+
+    export MSYS_NO_PATHCONV=1
+    exec "$@" <<<"$input"
+  '';
 
   # Environment for a CROSSED server, carried as argv rather than as the entry's
   # JSON `env'.
@@ -916,6 +1053,16 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    # A service with no crossing to fall back to would leave the Windows hook
+    # doing nothing whenever WSL is down, silently; and windowsHookEntries
+    # drops a null-bin hook before it would ever see the service.
+    assertions = [
+      {
+        assertion = lib.all (c: c.windowsService == null || c.windowsProfileBin != null) allHookCommands;
+        message = "my.claudeCode: a hook sets windowsService without windowsProfileBin; the service needs a crossing to fall back to.";
+      }
+    ];
+
     # One `my' block rather than four assignments to it: statix W20 refuses the
     # repeated key, and the pre-commit hook refuses the commit. Worth stating
     # because the three Windows entries below were added together and the lint
@@ -974,6 +1121,15 @@ in {
           target = ".claude/statusline-command.sh";
           mode = "own";
           text = builtins.readFile ./claude-statusline-windows.sh;
+        };
+
+        # The curl.exe-first wrapper any windowsService hook is rendered
+        # through; see hookViaServiceScript. Same pairing rule as the
+        # statusline: present exactly when the fragment names it.
+        claude-hook-via-service = lib.mkIf (lib.any (c: c.windowsService != null) allHookCommands) {
+          target = hookViaServiceTarget;
+          mode = "own";
+          text = hookViaServiceScript;
         };
 
         # The same sections, joined the same way, for the same reason -- and the

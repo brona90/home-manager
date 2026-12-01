@@ -18,6 +18,7 @@ Usage (via the `kg` wrapper on PATH, or `uv run kg_cli.py`):
   kg merge "<source>" "<target>"
   kg delete "<name>"
   kg forget "<name>" "<substring>" ["<substring2>" ...]
+  kg prompt-hook DEADLINE_MS BUDGET COOLDOWN   (UserPromptSubmit JSON on stdin)
 """
 import json
 import sys
@@ -75,6 +76,11 @@ def _run(argv: list[str]) -> int:
         print(__doc__)
         return 1
     cmd, rest = argv[0], argv[1:]
+    if cmd == "prompt-hook":
+        # kg-prompt-recall-hook's fallback when kg-recall-service is not
+        # answering; reports and exits on its own (see kg_hook.cli).
+        import kg_hook
+        kg_hook.cli(rest)
     if cmd == "stats":
         _pp(kg.kg_stats())
     elif cmd == "recall":

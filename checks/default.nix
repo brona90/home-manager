@@ -109,6 +109,8 @@ import ./tmux-helper.nix {inherit pkgs;}
     }
     // import ./windows-bridge.nix {
       inherit lib pkgs winSettingsText winTargets winMergedFiles winProfileBins;
+      hookViaServiceText =
+        (homeConfigs."${user.username}@${system}".config.my.windowsBridge.files.claude-hook-via-service or {text = "";}).text;
       # A Windows hook command names a binary under the active generation's
       # home-path/bin. Whether that binary is IN it is a fact about home.packages, not about
       # the fragment, so the guard needs both halves to compare them.
@@ -127,6 +129,7 @@ import ./tmux-helper.nix {inherit pkgs;}
       inherit (homeConfigs."${user.username}@${system}".config.my.ollama) residentModels cudaArch;
       kgHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.promptRecallHookPackage;
       kgSessionHook = homeConfigs."${user.username}@${system}".config.my.claudeKg.sessionStartHookPackage;
+      kgPackage = homeConfigs."${user.username}@${system}".config.my.claudeKg.package;
     }
     // import ./service-binds.nix {
       inherit pkgs;
