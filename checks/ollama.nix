@@ -10,6 +10,14 @@
 # does the same. Every such spot below is written as `if ...; then fail; fi`
 # or ends in `|| true` on purpose.
 #
+# The same option makes `big-producer | grep -q X` FAIL ON A MATCH, at
+# random: grep -q exits at the first hit, the producer takes SIGPIPE on its
+# next write, and pipefail reports the 141. Only a producer that has already
+# written everything into the 64 KiB pipe buffer escapes. Hand grep the
+# files instead of piping them in. (This is how ollama-unit-pins-gpu-library
+# turned master red at 7adf497 with the pinned path in its own "opened" list,
+# on a tree byte-identical to the green PR head.)
+#
 # Inputs, passed by checks/default.nix. Nothing in this file reads flake.nix's
 # scope; if it is not in this list, it is not available here.
 #   pkgs       -- `pkgsFor system` for the system being checked.
@@ -185,7 +193,11 @@ in {
         fail "the warm-up exited $rc with no GPU present; it must always exit 0." \
           'A warm-up that fails takes the server down with it.' "$(cat warm.log)"
       fi
-      if ! cat "$TMPDIR"/ld.* 2>/dev/null | grep -qF "file=$lib_dir/$gpu_lib/libggml-cuda.so "; then
+      # grep reads the trace files itself: `cat ld.* | grep -q` under pipefail
+      # failed whenever cat was still writing at the match (~68 KiB of trace,
+      # 314 of 500 replays). No trace files at all leaves the glob literal, and
+      # grep exits 2 on it: still a failure, never a pass.
+      if ! grep -qsF -- "file=$lib_dir/$gpu_lib/libggml-cuda.so " "$TMPDIR"/ld.*; then
         fail "the warm-up never opened $lib_dir/$gpu_lib/libggml-cuda.so." \
           'Warming a different library than the pinned one warms nothing Ollama uses.' \
           "Libraries it opened: $(cat "$TMPDIR"/ld.* 2>/dev/null | grep -oE 'file=[^ ]*libggml-[a-z]+\.so' | sort -u | tr '\n' ' ')"
