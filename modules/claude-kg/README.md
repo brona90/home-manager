@@ -16,6 +16,11 @@ enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
   - `kg-capture-hook` — the SessionEnd hook (local backend by default).
   - `kg-snapshot` — Qdrant snapshot + prune (run by the timer).
   - `kg-seed`, `kg-reembed` — maintenance helpers.
+  - `kg-recall-service` — the resident UserPromptSubmit recall (see below).
+  - `kg prompt-hook` — the same recall in a fresh process, the fallback.
+  Bytecode ships in the package (`compileall --invalidation-mode
+  unchecked-hash`): the store copy is read-only, so without it `kg_server.py`
+  was recompiled on every run.
   `default.nix` additionally installs three wrappers so the hooks have stable
   names in the home-path bin directory the Windows side crosses into
   (`~/.local/state/home-manager/gcroots/current-home/home-path/bin`, not
@@ -36,11 +41,38 @@ enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
   - bounds the two read-side hooks by a total deadline each —
     `my.claudeKg.promptBudget` (6s) and `my.claudeKg.sessionStartBudget` (8s) —
     from which their Claude Code timeouts are derived. `resume`/`fork` session
-    starts only probe the embedder; `compact` does nothing. After a hard backend
-    failure, or two recall timeouts in a row, both hooks skip the backends for
-    `my.claudeKg.breakerCooldown` (300s) and print a one-line notice instead;
-    `rm ~/.cache/claude-kg/read-hook-breaker` ends that early. `checks/ollama.nix` (`kg-read-hooks-stay-in-budget`) runs
-    both hooks against a stalling fake backend to hold them to it.
+    starts only probe the embedder; `compact` does nothing.
+  - **circuit breaker**, shared by both hooks and the service through one stamp
+    file: a missing model, Qdrant down, or a crashed recall is two strikes and
+    pauses recall for `my.claudeKg.breakerCooldown` (300s) at once; a recall
+    timeout, or an embedder that does not answer at all, is ONE strike, so only
+    a second one in the cooldown pauses it; an embedder whose `ollama` unit is
+    still `activating` (WSL just booted) is no strike, just an "embedder still
+    starting" notice. While paused the hooks print one line and ask nothing;
+    `rm ~/.cache/claude-kg/read-hook-breaker` ends that early.
+  - runs **`kg-recall-service`** as a `systemd --user` service
+    (`kg-recall.service`, `Restart=on-failure`) on 127.0.0.1, port
+    `my.claudeKg.recallPort` (default 7717; loopback only). It keeps `kg_hook` imported and both httpx
+    clients warm and answers `POST /recall` with the UserPromptSubmit JSON:
+    `200` = the hook's stdout, `503` = its stderr line (exit 1). Its own
+    budget is `my.claudeKg.serviceBudget` (4s). The recall it runs — and the
+    fallback runs — uses depth 0 (the hook reads only the seeds; the depth-1
+    expansion cost 0.25-0.3s and was discarded), embeds only the first 1000
+    characters of the prompt, and has no separate `/api/tags` probe: the
+    recall's own error names the backend that failed. Output is byte-identical
+    to the old shell hook's (`tests/test_prompt_hook.py` checks it against jq).
+  - **who calls it.** On Windows the UserPromptSubmit hook is
+    `bash ~/.claude/claude-hook-via-service.sh <url> 1 5 wsl.exe -d Debian -- …/kg-prompt-recall-hook --direct`:
+    `curl.exe` to the service first (~0.45-0.5s measured from Git Bash, against
+    1.8-2.1s for the old `wsl.exe` crossing), and the `wsl.exe` crossing — with
+    the payload on stdin — only when nothing accepts the connection within 1s
+    (2.5-3.0s). In WSL, `kg-prompt-recall-hook` asks the service itself (0.5s
+    connect bound) and runs `kg prompt-hook` under its own deadline when it
+    does not answer; `--direct` skips that attempt.
+    `checks/ollama.nix` (`kg-read-hooks-stay-in-budget`) runs both hooks and the
+    service against a stalling fake backend; `checks/windows-bridge.nix`
+    (`windows-bridge-hook-via-service-falls-back`) runs the Windows wrapper
+    through every branch.
   - runs **Qdrant** as a `systemd --user` service (`qdrant.service`).
   - runs a daily snapshot via `kg-snapshot.service` + `.timer` (03:17).
 - **`src/`** — the Python/shell sources.
@@ -60,8 +92,10 @@ enabled via `my.claudeKg.enable` (set on the WSL host). The module also takes
 ## Operating
 
 ```bash
-systemctl --user status qdrant kg-snapshot.timer
+systemctl --user status qdrant kg-recall kg-snapshot.timer
 systemctl --user restart qdrant
+curl -s http://127.0.0.1:7717/health          # kg-recall-service: "ok"
+journalctl --user -u kg-recall -f
 kg stats
 journalctl --user -u qdrant -f
 tail -f ~/.local/share/claude-kg/capture.log

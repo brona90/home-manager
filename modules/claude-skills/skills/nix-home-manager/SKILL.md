@@ -122,8 +122,8 @@ bug — work out what it was protecting before you touch the guard itself.
 | `ollama-unit-pins-gpu-library` | the Ollama unit pins `OLLAMA_LLM_LIBRARY` to a GPU library the bundle really ships, and its `ExecStartPre` warm-up, run in the sandbox, opens that same `libggml-cuda.so`, exits 0 with no GPU, and fits a `TimeoutStartSec` above systemd's 90 s (unpinned, boot-time discovery lost every CUDA probe and served on the CPU at 4 of 12 starts) |
 | `ollama-gpu-library-has-native-sass` | the pinned `libggml-cuda.so` carries SASS for `my.ollama.cudaArch` (read from its fatbin), so kernels are never JIT-compiled from PTX on the request path (`cuda_v13` is PTX-only: 76s loads, ~4s embeds one prompt in five) |
 | `ollama-models-pins-embedder-resident` | the boot-time `ollama-pull-models` script, run against a fake Ollama, loads every `my.ollama.residentModels` entry with `keep_alive: -1` (a cold embedder costs 10-160s here, more than the recall budget) and then sends it one short and one long warm-up embed (`my.ollama.warmupInputWords`), and fails, saying so, when they land on the CPU (`size_vram` 0) |
-| `kg-recall-hook-probes-before-spending` | the kg recall hook probes the embedder first, reports failure, and never blocks the prompt |
-| `kg-read-hooks-stay-in-budget` | both kg read hooks, run against a fake backend that answers the probe and then stalls, give up within a few seconds; a hard failure or a second timeout trips the circuit breaker, after which they cost ~0s and ask the backend nothing; `resume`/`fork` only probe |
+| `kg-recall-hook-probes-before-spending` | the session-start hook probes the embedder (bounded) before its recall; the prompt hook's `kg-recall-service` call is bounded both ways and its `kg prompt-hook` fallback is wrapped in `timeout`, unpiped and unsilenced; neither can exit 2 and block the prompt |
+| `kg-read-hooks-stay-in-budget` | both kg read hooks and `kg-recall-service`, run against a fake backend that answers liveness questions and stalls on the embed, give up within a few seconds; a hard failure (missing model, Qdrant down) or a second timeout trips the circuit breaker, after which they cost ~0s and ask the backend nothing; an unreachable embedder is one strike and an `activating` ollama unit none; `resume`/`fork` only probe |
 | `ci-emacs-gate` | `build-home` has no job-level `if` (that is what made it skip on every PR), exactly one of its steps runs `verify.sh`, and nothing in `ci.yml` runs Emacs with `--batch` |
 | `emacs-report-framing` | nothing `verify.el` captures can write the report's framing: the real writer is run over text shaped like a `=== PASS` banner and exactly one column-0 banner may come out |
 | `lint-tools-pinned` | no lint step and no line of `verify.sh` resolves a tool through `nixpkgs#`, and `verify.sh` never uses `--impure` |
@@ -140,13 +140,15 @@ bug — work out what it was protecting before you touch the guard itself.
 | `windows-bridge-no-nix-profile` | no Windows fragment reaches a binary through `~/.nix-profile/bin`, which is missing for the length of every switch; crossings use `~/.local/state/home-manager/gcroots/current-home/home-path/bin` |
 | `windows-bridge-profile-bins-exist` | every name crossed through `home-path/bin` (kg hooks, MCP servers) is provided by some package in `home.packages` |
 | `windows-bridge-profile-bin-installed` | the crossed home-guard binary is installed in the profile by identity, not merely by name |
-| `windows-bridge-claude-kg-hooks` | the three claude-kg hooks are still generated for the Windows side |
+| `windows-bridge-claude-kg-hooks` | the three claude-kg hooks are still generated for the Windows side, the prompt one as `claude-hook-via-service.sh` (curl.exe to `kg-recall-service`) with its `wsl.exe` fallback crossing on the same line |
+| `windows-bridge-hook-via-service-falls-back` | that wrapper, run in the sandbox with stand-in `curl.exe`/`wsl.exe`: 200/503 print to stdout/stderr without crossing, an accepted-then-silent service is reported without crossing, and with nothing listening it crosses with the payload on stdin intact and `MSYS_NO_PATHCONV=1` |
+| `windows-bridge-windows-choices` | the Windows-only choices are claimed by the fragments, not hand edits: cloudflare/cowork plugins off, the 24 `cloudflare-api` skills off under both prefixes, `mcpServers.cloudflare-api` and `autoUpdates: true` in `.claude.json` — and none of them in the WSL `settings.json` |
 | `windows-bridge-home-guard-crosses` | the home-root write rule is actually wired for the Windows caller |
 | `windows-bridge-claude-surfaces` | `CLAUDE.md`, the statusline, the skill bundle and the subagents keep crossing to Windows |
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (32 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (34 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough
@@ -178,10 +180,12 @@ The default branch is `master`, not `main`.
 
 Do not add `Co-Authored-By` or "Generated with Claude Code" trailers: the managed
 `settings.json` sets `attribution.commit` and `attribution.pr` to empty strings
-precisely so they never appear, and a guard enforces it. (Claude Code running
-natively on Windows reads a *different*, hand-maintained `settings.json` that
-does not yet set this — so check which side you are on before writing a commit
-message.)
+precisely so they never appear, and a guard enforces it. Claude Code running
+natively on Windows reads a *different* `settings.json`; `modules/windows-bridge.nix`
+merges the same `attribution` block into it on every switch
+(`windows-bridge-attribution`), along with the hooks, the statusline and the
+Windows-only plugin and skill choices. Keys the fragment does not claim are
+still edited by hand there.
 
 ## Traps
 
@@ -208,6 +212,15 @@ message.)
   entry), `~/.local/state/home-manager/gcroots/current-home/home-path/bin/`:
   `~/.nix-profile/bin` is empty of `home.packages` for the 8-46 s of every
   switch, and a hook fired in that window exits 127.
+- The Windows UserPromptSubmit kg hook does not cross with `wsl.exe` first: it
+  is `bash ~/.claude/claude-hook-via-service.sh` (an owned bridge file
+  generated from `hookViaServiceScript` in `modules/claude-code.nix`), which
+  asks `kg-recall-service` on `127.0.0.1:7717` with `curl.exe` and crosses to
+  `kg-prompt-recall-hook --direct` only when nothing accepts the connection.
+  Slow Windows prompts (~2.5-3 s instead of ~0.5 s) mean the fallback is
+  running: check `systemctl --user status kg-recall` and
+  `curl -s http://127.0.0.1:7717/health`. Editing the wrapper on the Windows
+  disk is pointless — the next switch rewrites it.
 - `config.local.nix` merges over `config.nix` with `recursiveUpdate`: nested
   attrsets merge key-by-key, but **lists and scalars replace wholesale**.
 - Secrets are sops-nix (`secrets/secrets.yaml`, age key at
