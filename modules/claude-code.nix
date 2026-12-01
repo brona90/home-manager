@@ -26,6 +26,53 @@
     "cc-plugin-you-should-know@builtin" = true;
   };
 
+  # Plugin choices made on the WINDOWS side only, claimed there key by key so
+  # a rebuilt machine gets them back rather than depending on a hand edit.
+  # Both are `false', switched off there by hand on 2026-12-01. The WSL
+  # settings.json names neither (checked that day), so nothing is claimed
+  # there.
+  windowsOnlyPlugins = {
+    "cloudflare@cloudflare" = false;
+    "cowork-plugin-management@synced" = false;
+  };
+
+  # Skills the cloudflare-api MCP server publishes, switched off on Windows by
+  # hand on 2026-12-01 and claimed here so that choice survives a rebuilt
+  # machine. skillOverrides acts on MCP-server skills, not on plugin skills
+  # (the plugin is handled by windowsOnlyPlugins above), and the same skill is
+  # keyed under two prefixes -- `cloudflare-api:' and the plugin-registered
+  # `plugin_cloudflare_cloudflare-api:' -- so each name is claimed under both.
+  # A list rather than 48 literal lines, so adding a skill is one word.
+  cloudflareApiSkillsOff = [
+    "agents-sdk"
+    "artifacts"
+    "basin"
+    "cf-cli"
+    "cloudflare"
+    "cloudflare-app-bootstrap"
+    "cloudflare-email-service"
+    "cloudflare-one"
+    "cloudflare-one-migrations"
+    "durable-objects"
+    "flagship"
+    "frameworks-on-cloudflare"
+    "gateway-workers"
+    "k2"
+    "nextjs-on-cloudflare"
+    "sandbox-migrate-to-next"
+    "sandbox-next"
+    "sandbox-stable"
+    "turnstile-spin"
+    "web-perf"
+    "workers-best-practices"
+    "workers-development"
+    "workers-profiling"
+    "wrangler"
+  ];
+  windowsSkillOverrides = lib.listToAttrs (lib.concatMap (prefix:
+    map (skill: lib.nameValuePair "${prefix}:${skill}" "off") cloudflareApiSkillsOff)
+  ["cloudflare-api" "plugin_cloudflare_cloudflare-api"]);
+
   # WHY THIS GUARD EXISTS. A survey of this machine on 2026-08-29 found 371 loose
   # scripts sitting directly in /home/gfoster -- aud1.sh through aud15.sh,
   # brief-diag.sh, basecheck.sh -- and 303 of the 313 shell scripts among them
@@ -934,6 +981,11 @@
   #     merges objects recursively, so claiming one key leaves every plugin
   #     installed on that machine in place. Disabling a shared plugin from the
   #     Windows UI is reverted on the next switch, which is the point of sharing.
+  #   enabledPlugins.<each windowsOnlyPlugins key> -- the same mechanism for
+  #     choices that exist on Windows only (two plugins switched off there).
+  #   skillOverrides.<each windowsSkillOverrides key> -- named keys only, so a
+  #     skill switched off later from the UI is left alone; one switched back on
+  #     that this list names is reverted, which is the point of claiming it.
   #
   # NOT CLAIMED, each for a named writer rather than out of general caution.
   #   permissions -- Claude Code appends to permissions.allow every time a rule
@@ -949,7 +1001,10 @@
   #   autoMode.environment -- Claude Code generates it from the machine it is on,
   #     and it is correctly different there.
   #   env, model, tui, autoUpdatesChannel, autoCompactWindow and the remaining
-  #     preference keys -- written by the settings UI on that machine.
+  #     preference keys -- written by the settings UI on that machine. Not
+  #     skillOverrides as a whole (only the keys named above) and not
+  #     autoUpdates, which lives in .claude.json and is claimed there; see
+  #     claude-mcp below.
   #
   # Nothing is absent for a third reason any more. The one entry that used to be
   # -- hooks.PreToolUse / PostToolUse, "they simply do not work over there yet"
@@ -958,7 +1013,8 @@
   windowsSettings =
     {
       inherit (settings) attribution;
-      enabledPlugins = sharedPlugins;
+      enabledPlugins = sharedPlugins // windowsOnlyPlugins;
+      skillOverrides = windowsSkillOverrides;
 
       # Deliberately NOT the claude-powerline statusline rendered for the WSL
       # side. Its `block' and `weekly' segments read the usage ledger under
@@ -1162,10 +1218,31 @@ in {
         # directory Claude Code has ever been opened in. `own' would replace all
         # eighty-odd top-level keys of it with this single one on the next
         # switch. The bridge merges `mcpServers' and leaves the rest as found.
+        #
+        # Two more keys are claimed here, both Windows-only and both set by
+        # hand there on 2026-12-01 before being moved into the flake:
+        #   mcpServers.cloudflare-api -- Cloudflare's hosted MCP server, an http
+        #     server reached by URL, so it bypasses windowsMcpServers' wsl.exe
+        #     crossing. No headers: it authenticates with OAuth, and its tokens
+        #     are Claude Code's own state, not this file's. Not added to WSL,
+        #     where nothing asked for it.
+        #   autoUpdates -- the native Windows install has to update itself; it
+        #     is not a store path. The WSL side's binary is pkgs.claude-code and
+        #     its .claude.json is left exactly as it was.
         claude-mcp = {
           target = ".claude.json";
           mode = "merge-json";
-          text = builtins.toJSON {mcpServers = windowsMcpServers;};
+          text = builtins.toJSON {
+            mcpServers =
+              windowsMcpServers
+              // {
+                cloudflare-api = {
+                  type = "http";
+                  url = "https://mcp.cloudflare.com/mcp";
+                };
+              };
+            autoUpdates = true;
+          };
         };
       };
     };

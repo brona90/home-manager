@@ -80,6 +80,8 @@
 #                       the second one never. A merged file is exactly where a
 #                       store path is unsurvivable, so the guard has to follow
 #                       the mode, not a list somebody remembers to extend.
+#   settingsText     -- the rendered WSL ~/.claude/settings.json, so a
+#                       Windows-only choice can be shown NOT to reach it.
 #   hookViaServiceText -- the text of the claude-hook-via-service.sh bridge
 #                       file (empty if none is declared), for
 #                       windows-bridge-hook-via-service-falls-back.
@@ -96,6 +98,7 @@
   winMergedFiles,
   winProfileBins,
   hookViaServiceText,
+  settingsText,
 }: {
   windows-bridge-attribution =
     pkgs.runCommand "windows-bridge-attribution" {
@@ -547,6 +550,70 @@
       [ "$(cat "$TMPDIR/wsl.env")" = 1 ] || fail 'down: MSYS_NO_PATHCONV was not set for wsl.exe; Git Bash would mangle the /home path.'
       [ "$ms" -le 4000 ] || fail "down: took ''${ms}ms before crossing; the connect timeout must keep this short."
 
+      touch $out
+    '';
+
+  # The Windows-only Claude Code choices are claimed by the fragments.
+  #
+  # Made by hand in the Windows files on 2026-12-01 and then moved here, so a
+  # rebuilt machine gets them from the flake: two plugins switched off, the
+  # cloudflare-api MCP server's 24 skills switched off under BOTH of the
+  # prefixes Claude Code keys them by, that server itself in .claude.json, and
+  # autoUpdates for the native install. Each is a key the merge claims and
+  # nothing else checks: drop one from modules/claude-code.nix and every other
+  # guard stays green while the Windows file quietly keeps whatever it had --
+  # until it is rebuilt, when the choice is simply gone.
+  #
+  # The other direction too: none of it may reach the WSL settings.json, where
+  # the binary is the store's and nobody chose any of it.
+  #
+  # MUTATION MATRIX, 2026-12-01 (one anchor in a pristine modules/claude-code.nix,
+  # this guard built alone, file restored and sha256 compared; all matched).
+  # Control PASSES (0); every mutant fails with its GUARD: line (1):
+  #   Windows-only plugins dropped from the fragment
+  #   skillOverrides rendered under one prefix only
+  #   one skill ("wrangler") dropped from the list
+  #   cloudflare-api server renamed away
+  #   autoUpdates dropped
+  #   Windows-only plugins leaking into the WSL settings.json
+  windows-bridge-windows-choices =
+    pkgs.runCommand "windows-bridge-windows-choices" {
+      nativeBuildInputs = [pkgs.jq];
+      settings = winSettingsText;
+      wsl = settingsText;
+      manifest = builtins.toJSON winMergedFiles;
+      passAsFile = ["settings" "wsl" "manifest"];
+    } ''
+      fail() { echo "GUARD: $1"; shift; for l in "$@"; do echo "       $l"; done; exit 1; }
+
+      jq -r '.[] | select(.target == ".claude.json") | .text' "$manifestPath" > claude.json
+      [ -s claude.json ] || fail 'no merged .claude.json fragment was handed to this guard.'
+
+      jq -e '.enabledPlugins["cloudflare@cloudflare"] == false
+             and .enabledPlugins["cowork-plugin-management@synced"] == false' "$settingsPath" >/dev/null \
+        || fail 'the Windows settings.json fragment no longer switches off cloudflare@cloudflare and cowork-plugin-management@synced.'
+
+      # 24 skills x 2 prefixes, every one "off", and both prefixes for every
+      # name: a list rendered under one prefix only would leave half on.
+      jq -e '.skillOverrides as $o
+             | ($o | length) == 48
+             and ($o | to_entries | all(.value == "off"))
+             and ([$o | keys[] | select(startswith("cloudflare-api:")) | ltrimstr("cloudflare-api:")] | sort)
+                 == ([$o | keys[] | select(startswith("plugin_cloudflare_cloudflare-api:")) | ltrimstr("plugin_cloudflare_cloudflare-api:")] | sort)
+             and ($o | has("cloudflare-api:wrangler") and has("plugin_cloudflare_cloudflare-api:agents-sdk"))' \
+        "$settingsPath" >/dev/null \
+        || fail 'skillOverrides is not the 24 cloudflare-api skills "off" under both prefixes.' \
+          "got: $(jq -c '.skillOverrides | keys' "$settingsPath")"
+
+      jq -e '.mcpServers["cloudflare-api"] == {type: "http", url: "https://mcp.cloudflare.com/mcp"}' claude.json >/dev/null \
+        || fail '.claude.json no longer registers cloudflare-api as the bare http server (OAuth, no headers).' \
+          "got: $(jq -c '.mcpServers["cloudflare-api"]' claude.json)"
+      jq -e '.autoUpdates == true' claude.json >/dev/null \
+        || fail '.claude.json no longer sets autoUpdates: the native Windows install would stop updating itself.'
+
+      jq -e '(((.enabledPlugins // {}) | has("cloudflare@cloudflare") or has("cowork-plugin-management@synced")) | not)
+             and (has("skillOverrides") | not)' "$wslPath" >/dev/null \
+        || fail 'a Windows-only choice reached the WSL settings.json.'
       touch $out
     '';
 

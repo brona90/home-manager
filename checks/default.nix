@@ -108,7 +108,7 @@ import ./tmux-helper.nix {inherit pkgs;}
       homeDirectory = homeConfigs."${user.username}@${system}".config.home.homeDirectory;
     }
     // import ./windows-bridge.nix {
-      inherit lib pkgs winSettingsText winTargets winMergedFiles winProfileBins;
+      inherit lib pkgs settingsText winSettingsText winTargets winMergedFiles winProfileBins;
       hookViaServiceText =
         (homeConfigs."${user.username}@${system}".config.my.windowsBridge.files.claude-hook-via-service or {text = "";}).text;
       # A Windows hook command names a binary under the active generation's
