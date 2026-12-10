@@ -87,7 +87,7 @@ jobs:
             experimental-features = nix-command flakes
             accept-flake-config = true
             sandbox = false
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@v18
         with:
           name: nix-community
           extraPullNames: emacs,${{ env.CACHIX_CACHE }}
@@ -212,7 +212,7 @@ jobs:
             sandbox = false
             connect-timeout = 30
             download-attempts = 5
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@v18
         with:
           name: nix-community
           extraPullNames: emacs,${{ env.CACHIX_CACHE }}
@@ -296,7 +296,7 @@ jobs:
       # upload stalls past its timeout (first seen with a large fresh Emacs
       # closure). The explicit best-effort push step below replaces it: a
       # cache push must never fail CI after a successful build.
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@v18
         with:
           name: ${{ env.CACHIX_CACHE }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -380,7 +380,7 @@ jobs:
             sandbox = false
 
       # Read-only: pull from caches but don't push (Docker images bloat cachix)
-      - uses: cachix/cachix-action@v17
+      - uses: cachix/cachix-action@v18
         with:
           name: ${{ env.CACHIX_CACHE }}
           extraPullNames: nix-community,emacs
