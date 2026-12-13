@@ -34,6 +34,14 @@ in {
           "lilypond"
           "sbcl"
           "displayplacer"
+          # Build tools for the kid-with-sword-remake (nxnative) Ocarina of
+          # Time port in ~/Games/kid-with-sword-remake: its README asks for
+          # these three from Homebrew. xcodes fetches Xcode 27.2, which the
+          # port pins and which no cask provides.
+          "xcodegen"
+          "zstd"
+          "glslang"
+          "xcodes"
         ];
     };
   };
