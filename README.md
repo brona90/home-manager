@@ -543,15 +543,15 @@ In Debian, build the image. The builder needs root and writes a `.wsl` file:
 
 ```bash
 nix build ~/.config/home-manager#nixosConfigurations.nixos.config.system.build.tarballBuilder -o /tmp/nixos-tarball
-mkdir -p /mnt/d/WSL
-sudo /tmp/nixos-tarball/bin/nixos-wsl-tarball-builder /mnt/d/WSL/nixos.wsl
+mkdir -p /mnt/c/WSL
+sudo /tmp/nixos-tarball/bin/nixos-wsl-tarball-builder /mnt/c/WSL/nixos.wsl
 ```
 
 In PowerShell, import it under its own name. This leaves Debian, and which
 distro is the default, alone:
 
 ```powershell
-wsl --import NixOS D:\WSL\NixOS D:\WSL\nixos.wsl
+wsl --import NixOS C:\WSL\NixOS C:\WSL\nixos.wsl
 wsl -l -v          # Debian still has the *
 wsl -d NixOS
 ```

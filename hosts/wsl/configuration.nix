@@ -55,5 +55,5 @@ in {
 
   # The release this host's stateful defaults come from. Never installed before
   # this, so it is not carrying anything older. Do not bump it afterwards.
-  system.stateVersion = "26.11";
+  system.stateVersion = "27.05";
 }
