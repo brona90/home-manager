@@ -543,6 +543,7 @@ In Debian, build the image. The builder needs root and writes a `.wsl` file:
 
 ```bash
 nix build ~/.config/home-manager#nixosConfigurations.nixos.config.system.build.tarballBuilder -o /tmp/nixos-tarball
+mkdir -p /mnt/d/WSL
 sudo /tmp/nixos-tarball/bin/nixos-wsl-tarball-builder /mnt/d/WSL/nixos.wsl
 ```
 
