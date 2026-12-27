@@ -4,6 +4,7 @@
 # rules out, and what changes when Debian is retired, is in ./cutover.nix;
 # README.md, "NixOS-WSL trial", has the install steps.
 {
+  lib,
   pkgs,
   userConfig,
   ...
@@ -50,6 +51,11 @@ in {
       libGL
     ];
   };
+
+  # nix-ld looks only in its own library set, so an unpatched program (nvidia-smi,
+  # a CUDA wheel) never finds the driver that useWindowsDriver links here.
+  environment.sessionVariables.NIX_LD_LIBRARY_PATH =
+    lib.mkForce "/run/current-system/sw/share/nix-ld/lib:/run/opengl-driver/lib";
 
   users.users.${username}.extraGroups = ["wheel" "docker"];
 
