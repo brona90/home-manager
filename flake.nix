@@ -270,6 +270,10 @@
       # Host module name resolved from the users.*.hosts mapping in
       # config.nix; null means "generic platform profile only".
       host ? null,
+      # The homeConfigurations attribute this is published under. `hms' and
+      # `hmn' name it, so a second machine on the same system cannot switch
+      # itself to the first one's profile.
+      configName ? "${username}@${system}",
     }: let
       pkgs = pkgsFor system;
       homeDirectory = homeDirectoryFor {inherit system username;};
@@ -341,8 +345,8 @@
                   package = pkgs.callPackage ./modules/emacs/vanilla/package.nix {};
                 };
                 emacsDoctor.enable = true;
-                zsh.extraAliases.hms = ''home-manager switch --flake "$HOME/.config/home-manager#${username}@${system}" -b backup'';
-                zsh.extraAliases.hmn = ''home-manager news --flake "$HOME/.config/home-manager#${username}@${system}"'';
+                zsh.extraAliases.hms = ''home-manager switch --flake "$HOME/.config/home-manager#${configName}" -b backup'';
+                zsh.extraAliases.hmn = ''home-manager news --flake "$HOME/.config/home-manager#${configName}"'';
               };
             }
           ];
@@ -365,6 +369,16 @@
               }
           ) {}
           user.systems
+          // nixpkgs.lib.mapAttrs' (
+            hostname: named: let
+              configName = "${user.username}@${hostname}";
+            in
+              nixpkgs.lib.nameValuePair configName (mkHomeConfiguration {
+                inherit (user) username;
+                inherit (named) system host;
+                inherit configName;
+              })
+          ) (user.namedHosts or {})
       ) {}
       userConfig.users;
 
@@ -387,8 +401,8 @@
 
     # Docker image name from config
     dockerImageName = "${repoConfig.dockerHubUser}/terminal";
-  in {
-    nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
+
+    nixosConfigs.nixos = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       specialArgs = {inherit userConfig gitConfig;};
       modules = [
@@ -397,6 +411,8 @@
         ./hosts/wsl/configuration.nix
       ];
     };
+  in {
+    nixosConfigurations = nixosConfigs;
 
     homeConfigurations = homeConfigs;
 
@@ -415,8 +431,19 @@
             value = homeConfigs."${u.username}@${system}".activationPackage;
           }) (usersForSystem system)
         );
+
+        # The same for users.*.namedHosts: packages."home-<username>-<hostname>".
+        perNamedHostPackages = nixpkgs.lib.mergeAttrsList (
+          map (u:
+            nixpkgs.lib.mapAttrs' (hostname: _:
+              nixpkgs.lib.nameValuePair "home-${u.username}-${hostname}"
+              homeConfigs."${u.username}@${hostname}".activationPackage)
+            (nixpkgs.lib.filterAttrs (_: n: n.system == system) (u.namedHosts or {})))
+          userConfig.users
+        );
       in
         perUserPackages
+        // perNamedHostPackages
         // {
           tmux-helper = pkgs.callPackage ./modules/tmux-helper/package.nix {};
 
@@ -503,9 +530,16 @@
             meta.description = "Activate home-manager configuration for the current user";
             program = "${pkgs.writeShellApplication {
               name = "activate-home";
+              # A machine listed under users.*.namedHosts takes its own
+              # configuration, not the one its system is mapped to.
               text = ''
-                echo "Activating home-manager configuration for $USER@${system}..."
-                home-manager switch --flake "$HOME/.config/home-manager#$USER@${system}" -b backup
+                config="$USER@${system}"
+                named="$USER@$(uname -n)"
+                case " ${toString (builtins.attrNames homeConfigs)} " in
+                  *" $named "*) config="$named" ;;
+                esac
+                echo "Activating home-manager configuration for $config..."
+                home-manager switch --flake "$HOME/.config/home-manager#$config" -b backup
               '';
             }}/bin/activate-home";
           };
@@ -631,7 +665,7 @@
       system:
         import ./checks {
           inherit (nixpkgs) lib;
-          inherit system homeConfigs userForSystem devShellFor;
+          inherit system homeConfigs nixosConfigs userForSystem devShellFor;
           pkgs = pkgsFor system;
         }
     );

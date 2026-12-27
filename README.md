@@ -83,7 +83,7 @@ This repo is designed to be easily forked:
 |---------|-------------|
 | `hms`   | Home Manager switch (rebuild config) |
 | `hmn`   | `home-manager news` for the same flake — the release notes for what changed under you |
-| `nrs`   | NixOS rebuild switch (WSL host only — defined in `home/hosts/wsl.nix`) |
+| `nrs`   | NixOS rebuild switch (for the [NixOS-WSL trial](#nixos-wsl-trial) distro; defined in `home/hosts/wsl.nix`) |
 | `em`    | Emacs client (GUI frame, TTY when there is no display). Starts the daemon if it is not answering. |
 | `emt`   | Same, always a terminal frame |
 | `emacs-doctor` | Inspect/reset/monitor the Emacs daemon + WSL health (`status`, `reset`/`fix`, `gui-probe`, `watch`, `version`) — Linux only |
@@ -177,11 +177,12 @@ This repo is designed to be easily forked:
 │   ├── darwin.nix         # macOS-specific (platform-generic + shared brew-sync)
 │   └── hosts/             # Machine-specific layers (mapped via users.*.hosts in config.nix)
 │       ├── wsl.nix        # gfoster's WSL box: build farm, GPG bridge, /mnt/c aliases
+│       ├── wsl-nixos-trial.nix  # the same, minus what Debian already runs (gfoster@nixos)
 │       ├── personal-mac.nix  # Personal MacBooks: Homebrew lists
 │       └── corp-mac.nix   # Corporate Mac: Homebrew lists + Zscaler bypass
 ├── hosts/                 # NixOS configurations (unrelated to home/hosts/)
 │   ├── common/            # Shared NixOS settings
-│   └── wsl/               # WSL-specific config
+│   └── wsl/               # NixOS-WSL: configuration.nix, cutover.nix (off until Debian is retired)
 ├── modules/               # Reusable Home Manager modules
 │   ├── zsh.nix            # Shell config with oh-my-zsh, starship, mise, direnv
 │   ├── git.nix            # Git + GPG signing
@@ -238,6 +239,7 @@ This repo is designed to be easily forked:
 │   ├── docker-terminal.nix  # docker-terminal-no-ssh-mount
 │   ├── emacs-gate.nix     # ci-emacs-gate, emacs-report-framing
 │   ├── lint-tools.nix     # lint-tools-pinned
+│   ├── nixos-trial.nix    # nixos-trial-home-is-inert, nixos-trial-system-shares-nothing
 │   ├── ollama.nix         # ollama-unit-path-is-store-only,
 │   │                      #   ollama-unit-exports-driver-libs,
 │   │                      #   ollama-unit-pins-gpu-library,
@@ -517,6 +519,96 @@ cd ~/.config/home-manager
 git pull
 hms
 ```
+
+## NixOS-WSL trial
+
+`nixosConfigurations.nixos` (hostname `nixos`) is built to be installed as a
+**second** WSL distro beside Debian. Nothing about it replaces Debian.
+
+All WSL2 distros share one kernel and one network namespace, so a service
+running in both is a conflict, not a copy. The trial therefore leaves out
+everything Debian already does:
+
+| Half | Defined in | What is off |
+|---|---|---|
+| System | `hosts/wsl/`, `hosts/common/` | sshd, tailscale, avahi, cloudflared; also `systemd-sysctl`, which would change kernel settings Debian runs under. All but cloudflared sit behind `my.cutover.enable` in `hosts/wsl/cutover.nix` |
+| Home, `gfoster@nixos` | `home/hosts/wsl-nixos-trial.nix` (imports `wsl.nix`) | Qdrant/claude-kg, Ollama, SearXNG, the Emacs daemon, the GPG bridge, bench-refresh, the Windows bridge, the Orrery MCP server, the ScottApp agents, sops |
+
+`nixos-trial-home-is-inert` and `nixos-trial-system-shares-nothing` (see
+[Regression guards](#regression-guards)) keep it that way.
+
+### Installing
+
+In Debian, build the image. The builder needs root and writes a `.wsl` file:
+
+```bash
+nix build ~/.config/home-manager#nixosConfigurations.nixos.config.system.build.tarballBuilder -o /tmp/nixos-tarball
+sudo /tmp/nixos-tarball/bin/nixos-wsl-tarball-builder /mnt/d/WSL/nixos.wsl
+```
+
+In PowerShell, import it under its own name. This leaves Debian, and which
+distro is the default, alone:
+
+```powershell
+wsl --import NixOS D:\WSL\NixOS D:\WSL\nixos.wsl
+wsl -l -v          # Debian still has the *
+wsl -d NixOS
+```
+
+In NixOS, install the home profile:
+
+```bash
+nix shell nixpkgs#git -c git clone https://github.com/brona90/home-manager ~/.config/home-manager
+nix build ~/.config/home-manager#home-gfoster-nixos -o /tmp/home
+HOME_MANAGER_BACKUP_EXT=backup /tmp/home/activate
+```
+
+From then on `hms` and `nrs` work as they do elsewhere: `hms` there switches to
+`gfoster@nixos`, and `nrs` finds the system by hostname. Three things to know:
+
+- **Do not run `bootstrap.sh` there.** It picks a configuration by system, which
+  is Debian's, services and all.
+- **Do not run `nixos-rebuild` without `--flake`.** The image carries a stock
+  `/etc/nixos/configuration.nix` that is not this configuration.
+- **Signed commits fail there** until a signing key is reachable; the GPG bridge
+  to the YubiKey is one of the things left with Debian.
+
+For Docker, turn on the distro under Docker Desktop's Settings > Resources > WSL
+integration. To undo the whole trial: `wsl --unregister NixOS`, which deletes
+that distro's disk.
+
+### Its own age key
+
+The trial has no secrets: `my.sops.enable` is off, because sops-nix fails the
+switch when it cannot decrypt. NixOS gets a key of its own rather than a copy of
+Debian's, so that either can be retired alone:
+
+1. In NixOS: `nix shell nixpkgs#age -c age-keygen -o ~/.config/sops/age/keys.txt`
+   (create the directory first, mode 700).
+2. In Debian: add the printed public key to `.sops.yaml`, under `keys:` **and**
+   in `creation_rules`, then `sops updatekeys secrets/secrets.yaml`. The
+   `gfoster_wsl_nix` recipient already there belongs to an earlier install; do
+   not reuse it.
+3. Delete the `sops.enable` line from `home/hosts/wsl-nixos-trial.nix` and add
+   what it brings back to the allowlists in `checks/nixos-trial.nix`:
+   `sops-nix.service`, and the `sops-nix`, `createSshDir` and `importGpgKey`
+   activation steps.
+
+### Cutover, when Debian is retired
+
+1. Stop Debian's services, then copy what only it holds (the Qdrant data above
+   all).
+2. Set `users.users.<user>.openssh.authorizedKeys.keys` and
+   `my.cutover.enable = true` in `hosts/wsl/configuration.nix`: sshd on 2222
+   (keys only, no root), tailscale, avahi, and NixOS's sysctl defaults.
+   NixOS-WSL masks the NixOS firewall, so what may reach port 2222 is decided
+   by Windows' firewall.
+3. Point `namedHosts.nixos` in `config.nix` at `wsl`, delete
+   `wsl-nixos-trial.nix`, and retire the two trial guards.
+4. Set `my.claudeKg.dockerBin` and `my.searxng.dockerBin` if `docker` is not at
+   their default, `/usr/bin/docker`.
+5. Run cloudflared from a token file decrypted by sops. Its tunnel IDs and
+   hostnames stay out of this repository, which is public.
 
 ## Emacs
 
@@ -1035,7 +1127,7 @@ The CI is fork-friendly - lint and check always run, push operations only run if
 
 `nix flake check` builds these. Each one encodes a bug that already happened, so
 none of them is a style preference — if one fails, read what it caught rather
-than relaxing it. The thirty-four guards below are defined on `x86_64-linux` only,
+than relaxing it. The thirty-six guards below are defined on `x86_64-linux` only,
 because the content they guard is identical across systems; the two
 tmux-helper builds run on every system.
 
@@ -1077,6 +1169,8 @@ documents the whole interface a guard file is handed.
 | `services-images-pinned` | Those units running a floating tag instead of an `@sha256:` digest. With `:latest` the running version is whatever the daemon last pulled, recorded nowhere |
 | `services-on-dedicated-network` | Those units falling back to Docker's default `bridge` (or `host`/`none`), or naming a network their own `ExecStartPre` does not create. On 2026-11-23 the `docker0` interface vanished while dockerd kept using it: both services went dark from WSL and Windows alike, and no new default-bridge container could start. User-defined bridges survived (`lib/docker-network.nix`) |
 | `timer-oneshots-keep-old-on-switch` | A timer-started `Type=oneshot` user service without `X-SwitchMethod=keep-old` in its generated unit file. sd-switch restarts an ACTIVE oneshot whose unit changed and waits for the whole run against a 120s timeout: on 2026-11-30 a `bench-refresh` run took 134s, `hms` failed with "timed out waiting on channel", and every activation step after `reloadSystemd` — including the `current-home` GC root — never ran. Timers are discovered from the generated files, so a new one is covered the day it appears |
+| `nixos-trial-home-is-inert` | The NixOS trial profile (`gfoster@nixos`) gaining a user unit or activation step that is not on its allowlist, or an allowed step that mentions `/mnt/c`. It imports `wsl.nix` and subtracts, so a service added there for Debian would otherwise start in both distros, which share one network namespace: a port conflict at best, a second publisher of the live Bench at worst |
+| `nixos-trial-system-shares-nothing` | The trial NixOS system running sshd, tailscaled, avahi, cloudflared, Docker or a model/search service beside Debian's, any socket unit listening on a port number, or the services that write shared state: `firewall`, `nftables` and `systemd-sysctl` |
 | `branch-policy-hook` | The specflow branch-policy hook losing worktree-awareness, or ceasing to fail closed. It shipped blocking every worktree commit as if it were on master; the first fix then turned every parse miss into a silent ALLOW; a later review found `HEAD:master` / `+master` pushes and git behind `env`, `sudo` or `bash -c` going straight past it. Runs the shipped hook against the case matrix in `modules/claude-specflow/tests`, in both directions |
 | `mcp-servers-deps-from-nix` | An MCP server whose dependencies do not come from Nix. Allowlist, not denylist: every declared server must name the derivation that supplies its deps, that derivation must be in the registered command's runtime closure, and the server is started in the build sandbox (no network, empty `~/.cache`) and must answer `initialize` and a non-empty `tools/list`. orrery-mcp's launcher used `uv run --script` and stalled 25s on a cold cache; porkbun ran unpinned `npx -y` with API secrets in its env; and a nixpkgs bump to python mcp 2.2.0 killed claude-kg and searxng on import with every build green. orrery is the one server not started (its source is not vendored), and the derivation records that |
 | `claude-home-guard-wired` | The home-root write guard being defined but not referenced from `settings.json` under `PreToolUse`/`PostToolUse` with the right matchers. A hook nothing invokes refuses nothing |
