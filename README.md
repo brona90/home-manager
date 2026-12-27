@@ -574,6 +574,11 @@ From then on `hms` and `nrs` work as they do elsewhere: `hms` there switches to
 - **Signed commits fail there** until a signing key is reachable; the GPG bridge
   to the YubiKey is one of the things left with Debian.
 
+Old versions clean themselves up: once a day `nh clean` keeps the newest 3
+generations of every profile (system, home-manager, `nix profile`) and collects
+the rest, so a rollback reaches back three at most. `systemctl start nh-clean`
+runs it now.
+
 For Docker, turn on the distro under Docker Desktop's Settings > Resources > WSL
 integration. To undo the whole trial: `wsl --unregister NixOS`, which deletes
 that distro's disk.
