@@ -44,17 +44,20 @@ in {
 
       connect-timeout = 5;
       # No keep-outputs: with it, garbage collection keeps every build
-      # dependency of everything still alive, and nix.gc below frees little.
+      # dependency of everything still alive, and the cleanup below frees little.
     };
 
-    # Root's daily collection covers the system profile, and every profile under
-    # /nix/var/nix/profiles. Standalone home-manager generations live in the
-    # user's own state directory: `ncgd' (modules/zsh.nix) is what expires those.
-    gc = {
-      automatic = true;
-      options = "--delete-older-than 14d";
-    };
     optimise.automatic = true;
+  };
+
+  # Keep the newest 3 generations of every profile, then collect garbage. Not
+  # nix.gc: it expires by age, so a week of rebuilds all stays, and run as root
+  # it never sees standalone home-manager's generations, which live in the user's
+  # state directory. --no-gcroots leaves `result' links and direnv shells alone.
+  programs.nh.clean = {
+    enable = true;
+    dates = "daily";
+    extraArgs = "--keep 3 --no-gcroots";
   };
 
   nixpkgs.config.allowUnfree = true;
