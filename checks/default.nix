@@ -27,6 +27,8 @@
 #                    .claude/settings.json (both the WSL file and the managed
 #                    fragment for the Windows one), so the guards see what
 #                    activation would write rather than what a module source says.
+#   nixosConfigs  -- the whole nixosConfigurations attrset, for the guard on
+#                    what the NixOS-WSL trial distro runs beside Debian.
 #   userForSystem -- system -> the config.nix user head-picked for that system
 #                    (or null); paired with homeConfigs to build the key above.
 #   devShellFor   -- system -> lib/dev-shell.nix's output set.
@@ -42,6 +44,7 @@
   pkgs,
   system,
   homeConfigs,
+  nixosConfigs,
   userForSystem,
   devShellFor,
 }:
@@ -157,5 +160,10 @@ import ./tmux-helper.nix {inherit pkgs;}
           homeConfigs."${user.username}@${system}".config.xdg.configFile);
     }
     // import ./branch-policy.nix {inherit pkgs;}
+    // import ./nixos-trial.nix {
+      inherit lib pkgs;
+      home = homeConfigs."${user.username}@nixos".config;
+      nixos = nixosConfigs.nixos.config;
+    }
     // import ./mcp-servers.nix {inherit lib pkgs mcpServers;}
 )

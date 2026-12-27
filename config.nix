@@ -28,6 +28,10 @@
   # interop, corporate network workarounds, etc. A system with no mapping
   # gets only the generic platform profile.
   #
+  # `namedHosts` (optional) adds configurations for further machines on a
+  # system that `hosts` already maps, since `hosts` holds one per system:
+  #   namedHosts.<hostname> = { system = "..."; host = "<name>"; };
+  #
   # Forks: add your own files under home/hosts/ and point these mappings at
   # them, or drop the `hosts` attribute entirely. Host-internal data (e.g.
   # the Homebrew lists) can also be overridden without editing tracked files
@@ -40,9 +44,16 @@
       username = "gfoster";
       systems = ["x86_64-linux" "x86_64-darwin" "aarch64-darwin"];
       hosts = {
-        "x86_64-linux" = "wsl"; # NixOS-WSL box: build farm, GPG bridge, /mnt/c aliases
+        "x86_64-linux" = "wsl"; # Debian WSL box: build farm, GPG bridge, /mnt/c aliases
         "x86_64-darwin" = "personal-mac"; # Intel MacBook
         "aarch64-darwin" = "personal-mac"; # Apple Silicon MacBook
+      };
+      # A second machine on a system `hosts` already maps. Keyed by hostname:
+      # homeConfigurations."gfoster@nixos", packages."home-gfoster-nixos".
+      # `hms` on that machine switches to that name, never to the one above.
+      namedHosts.nixos = {
+        system = "x86_64-linux";
+        host = "wsl-nixos-trial"; # NixOS-WSL beside Debian; see README.md
       };
     }
     {
