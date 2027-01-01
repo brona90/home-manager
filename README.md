@@ -232,6 +232,7 @@ This repo is designed to be easily forked:
 │   ├── default.nix        # Merges them; documents the interface a guard file is handed
 │   ├── branch-policy.nix  # branch-policy-hook
 │   ├── claude-settings.nix  # claude-settings-guards
+│   ├── claude-delete-prompt.nix  # claude-delete-prompt
 │   ├── claude-home-guard.nix  # claude-home-guard-wired, claude-home-guard-decides
 │   ├── mcp-servers.nix    # mcp-servers-deps-from-nix (+ mcp-handshake.py)
 │   ├── windows-bridge.nix   # windows-bridge-* (ten checks; see the table)
@@ -1133,7 +1134,7 @@ The CI is fork-friendly - lint and check always run, push operations only run if
 
 `nix flake check` builds these. Each one encodes a bug that already happened, so
 none of them is a style preference — if one fails, read what it caught rather
-than relaxing it. The thirty-six guards below are defined on `x86_64-linux` only,
+than relaxing it. The thirty-seven guards below are defined on `x86_64-linux` only,
 because the content they guard is identical across systems; the two
 tmux-helper builds run on every system.
 
@@ -1156,6 +1157,7 @@ documents the whole interface a guard file is handed.
 | Check | What it refuses to let back in |
 |---|---|
 | `claude-settings-guards` | Claude Code attributing itself in commits/PRs (`attribution` must be `{commit: "", pr: ""}`), and `mcp__emacs__emacs_eval` being auto-allowed — arbitrary elisp is arbitrary shell |
+| `claude-delete-prompt` | Claude Code deleting without asking. On 2026-12-31 an agent deleted files it had only been asked about; `deletePromptRules` in `modules/claude-code.nix` now puts the delete commands of both shells (`rm`, `rmdir`, `unlink`, `shred`, `find -delete`, `find -exec rm`, `git clean`; `Remove-Item` and its aliases, `Clear-Content`, `Clear-RecycleBin`) under `permissions.ask`. Fails if either the WSL `settings.json` or the Windows fragment loses one of those rules, if either gains an `allow` rule for `rm` / `Remove-Item`, or if the Windows fragment claims any key under `permissions` other than `ask` — the bridge merge replaces arrays, so a claimed `allow` would wipe the rules approved on that machine |
 | `docker-terminal-no-ssh-mount` | `~/.ssh` being bind-mounted into a container. It holds the sops-decrypted private key; SSH into containers is agent-forwarding only |
 | `ci-emacs-gate` | (a) `build-home` regaining a job-level `if`, (b) no step running `modules/emacs/vanilla/verify.sh`, (c) anything in `ci.yml` running `emacs --batch` — batch does not load `init.el`, so a batch check reports success having loaded nothing |
 | `emacs-report-framing` | Captured text being able to write the gate report's own framing. Every section of `verify.el` interpolates something read out of the running Emacs — leader-map command symbols, `*Messages*` lines, lilypond's stderr — and a newline inside any of it used to land the rest at column 0 in the gate's voice, so a run ending `=== FAIL` could also carry a `=== PASS` line. Runs the real report writer over text shaped like the framing and requires exactly one column-0 banner |

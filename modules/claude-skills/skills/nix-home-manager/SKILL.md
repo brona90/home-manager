@@ -113,6 +113,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | Guard | Asserts |
 |---|---|
 | `claude-settings-guards` | `settings.json` keeps `attribution = {commit = ""; pr = "";}`, and `mcp__emacs__emacs_eval` is never auto-allowed (arbitrary elisp is arbitrary shell, and it would bypass every other permission gate) |
+| `claude-delete-prompt` | both the WSL `settings.json` and the Windows fragment carry every delete-prompt rule under `permissions.ask` (`deletePromptRules` in `modules/claude-code.nix`: `Bash(rm *)`, `PowerShell(Remove-Item *)` and the rest), neither has an `allow` rule for `rm` / `Remove-Item`, and the Windows fragment claims no `permissions` key but `ask` (the merge replaces arrays; a claimed `allow` would wipe rules approved there) |
 | `docker-terminal-no-ssh-mount` | `~/.ssh` is never bind-mounted into the docker terminal |
 | `services-bind-loopback-only` | the Qdrant and SearXNG units publish only on `127.0.0.1`/`[::1]` (neither authenticates; under mirrored networking a wildcard bind is the LAN) |
 | `services-images-pinned` | those units run an `@sha256:` digest, never a floating tag |
@@ -151,7 +152,7 @@ bug — work out what it was protecting before you touch the guard itself.
 | `tmux-helper-build`, `tmux-helper-vet` | the Go helper builds and `go vet` passes |
 
 The table must name every check `nix eval --json .#checks.x86_64-linux --apply
-builtins.attrNames` lists (36 guards plus the two tmux builds) and nothing it
+builtins.attrNames` lists (37 guards plus the two tmux builds) and nothing it
 does not; compare against that, not against this table.
 
 There is no pre-push `nix flake check` — it held the connection open long enough

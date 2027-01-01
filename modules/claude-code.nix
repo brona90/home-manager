@@ -759,6 +759,52 @@
     )
     (lib.filterAttrs (_: s: s.windowsProfileBin != null) cfg.mcpServers);
 
+  # ALWAYS PROMPT BEFORE A DELETE. `permissions.ask' rules: Claude Code stops and
+  # asks before running a matching command, whatever the permission mode and
+  # whatever has been allow-listed (precedence is deny, then ask, then allow).
+  #
+  # Added 2026-12-31, after an agent deleted files it had only been asked ABOUT.
+  # The point is that a delete is never something a session decides on its own.
+  #
+  # ONE LIST, BOTH SIDES. Read by `settings' (the WSL ~/.claude/settings.json)
+  # and by `windowsSettings' (the fragment merged into the Windows one), so the
+  # two cannot drift. Both tool families are listed on both sides on purpose: a
+  # rule for a tool that does not exist on one side matches nothing there, while
+  # a missing rule is a delete that runs unasked -- and Windows sessions do have
+  # a Bash tool (Git Bash) beside PowerShell.
+  #
+  # WHAT THIS IS NOT. The patterns are command prefixes, so this catches the
+  # ordinary spellings and not every way a file can be destroyed: `python -c
+  # "os.remove(...)"', a redirect that truncates, `git checkout -- <file>' and
+  # `mv' over an existing file all pass. It is a prompt on the commands an agent
+  # reaches for when it means to delete, not a sandbox.
+  #
+  # checks/claude-delete-prompt.nix holds both renderings to this list and
+  # refuses an `allow' rule for rm / Remove-Item. Removing a rule here means
+  # removing it there too, deliberately.
+  deletePromptRules = [
+    "Bash(rm *)"
+    "Bash(rmdir *)"
+    "Bash(unlink *)"
+    "Bash(shred *)"
+    "Bash(find * -delete*)"
+    "Bash(find * -exec rm *)"
+    "Bash(git clean *)"
+    "PowerShell(Remove-Item *)"
+    # Remove-Item's aliases. PowerShell resolves all of them to the same cmdlet,
+    # so prompting on the full name alone would leave five unprompted spellings.
+    "PowerShell(rm *)"
+    "PowerShell(del *)"
+    "PowerShell(rd *)"
+    "PowerShell(ri *)"
+    "PowerShell(erase *)"
+    "PowerShell(rmdir *)"
+    # Empties a file without removing it; for the content, the same loss.
+    "PowerShell(Clear-Content *)"
+    # No space before the `*': it is routinely run with no arguments at all.
+    "PowerShell(Clear-RecycleBin*)"
+  ];
+
   settings = {
     # No agent attribution in commit messages or PR bodies (no
     # Co-Authored-By trailers, no "Generated with Claude Code" footers).
@@ -805,6 +851,9 @@
         # path that bypasses every other permission gate.
         "mcp__emacs__emacs_show_diff"
       ];
+      # Deletes always prompt; see deletePromptRules above. Never add an
+      # `allow' rule for rm or Remove-Item above -- the guard refuses it.
+      ask = deletePromptRules;
     };
     hooks =
       {
@@ -986,9 +1035,23 @@
   #   skillOverrides.<each windowsSkillOverrides key> -- named keys only, so a
   #     skill switched off later from the UI is left alone; one switched back on
   #     that this list names is reverted, which is the point of claiming it.
+  #   permissions.ask -- that one key and no other under `permissions'. It is
+  #     deletePromptRules, the always-prompt-before-a-delete list, which is
+  #     policy and the same decision on both sides, exactly as attribution is.
+  #     jq's `*' merges OBJECTS recursively, so claiming permissions.ask leaves
+  #     permissions.allow, permissions.deny and permissions.defaultMode on that
+  #     machine exactly as they are. It REPLACES arrays, though, so the ask list
+  #     itself is the flake's alone: a rule added to it by hand on the Windows
+  #     side is reported as drift, backed up, and gone at the next switch. Add
+  #     it to deletePromptRules instead. That is acceptable for `ask' where it
+  #     is not for `allow', because Claude Code never appends to `ask' by itself
+  #     -- "always allow" writes to `allow' -- so the only other writer is a
+  #     human, who has this file. checks/claude-delete-prompt.nix asserts the
+  #     fragment claims `ask' and nothing else under `permissions'.
   #
   # NOT CLAIMED, each for a named writer rather than out of general caution.
-  #   permissions -- Claude Code appends to permissions.allow every time a rule
+  #   permissions.allow (and deny, defaultMode) -- Claude Code appends to
+  #     permissions.allow every time a rule
   #     is approved with "always allow", and jq's `*' REPLACES arrays instead of
   #     merging them, so claiming this would delete every rule approved since the
   #     last switch, on every switch. The two lists also differ legitimately: the
@@ -1013,6 +1076,9 @@
   windowsSettings =
     {
       inherit (settings) attribution;
+      # `ask' ONLY. Any other key under `permissions' here would overwrite a list
+      # Claude Code maintains on that machine; see CLAIMED / NOT CLAIMED above.
+      permissions = {inherit (settings.permissions) ask;};
       enabledPlugins = sharedPlugins // windowsOnlyPlugins;
       skillOverrides = windowsSkillOverrides;
 

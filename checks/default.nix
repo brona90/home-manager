@@ -105,6 +105,9 @@ import ./tmux-helper.nix {inherit pkgs;}
     dev = devShellFor system;
   in
     import ./claude-settings.nix {inherit pkgs settingsText;}
+    # Both renderings, because the rule is the same on both sides and the
+    # Windows one is the file claude-settings.nix has never been able to see.
+    // import ./claude-delete-prompt.nix {inherit pkgs settingsText winSettingsText;}
     // import ./claude-home-guard.nix {
       inherit pkgs settingsText;
       homeWriteGuard = homeConfigs."${user.username}@${system}".config.my.claudeCode.homeWriteGuardPackage;
